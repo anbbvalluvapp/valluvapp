@@ -1,0 +1,17 @@
+go 1.26.4
+
+use (
+	.
+	./common
+	./core
+	./dmodelcore
+	../shared/dmodels
+	./logging
+	./modules
+	./persistence
+	./runner
+	../shared/shared
+	./themain
+	./thesvcs
+	./theuserapp
+)

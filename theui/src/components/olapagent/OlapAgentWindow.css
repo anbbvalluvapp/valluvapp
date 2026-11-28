@@ -1,0 +1,915 @@
+/* OLAP Sidebar & Tabbed Workspace Glue (reuses .header-bar, .main-container, .workspace, .sidebar, .content-area, .tabs-bar, .tab, .tab-pane, .footer-bar from app.css) */
+.olap-sidebar-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.olap-sidebar-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+
+.olap-tab-label {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-pane.olap-conv-pane.active {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.tab-pane.olap-info-pane.active {
+  padding: 1rem 1.25rem;
+}
+
+.olap-tab-body {
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.olap-new-chat-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: var(--font-size-sm, 0.75rem);
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.olap-new-chat-btn:hover {
+  background: var(--accent-hover);
+}
+
+.olap-search-input {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-xs, 0.6875rem);
+  outline: none;
+}
+
+.olap-search-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-subtle);
+}
+
+.olap-conv-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.olap-empty-sidebar {
+  padding: 12px;
+  text-align: center;
+  font-size: var(--font-size-xs, 0.6875rem);
+  color: var(--text-muted);
+}
+
+.olap-conv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  cursor: pointer;
+  font-size: var(--font-size-xs, 0.6875rem);
+  color: var(--text-primary);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.olap-conv-item:hover {
+  background: var(--bg-tertiary);
+}
+
+.olap-conv-item.active {
+  background: var(--tenant-badge-bg);
+  border-color: var(--tenant-badge-text);
+  font-weight: 600;
+}
+
+.olap-conv-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.olap-conv-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.olap-conv-delete {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.olap-conv-delete:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+/* Roles/Geos & Expandable Available Metrics Tab Body */
+.olap-rp-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.olap-ent-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.olap-rp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-rp-section-title {
+  font-size: var(--font-size-xs, 0.6875rem);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.olap-rp-subsection-title {
+  font-size: var(--font-size-xs, 0.6875rem);
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.olap-ent-card {
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-ent-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-size-xs, 0.72rem);
+}
+
+.olap-ent-kv-stack {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.olap-ent-k {
+  color: var(--text-muted);
+}
+
+.olap-ent-v {
+  color: var(--text-primary);
+}
+
+.olap-ent-strong {
+  font-weight: 700;
+}
+
+.olap-ent-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.6875rem;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.olap-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.olap-scope-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-scope-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.olap-scope-label {
+  font-size: var(--font-size-xs, 0.6875rem);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.olap-scope-chip {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.olap-scope-chip.all {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.olap-pill-muted {
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.olap-grant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.olap-grant-card {
+  gap: 8px;
+}
+
+.olap-grant-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.olap-grant-scope {
+  font-weight: 600;
+  font-size: var(--font-size-xs, 0.72rem);
+  color: var(--text-primary);
+}
+
+.olap-grant-tenure {
+  font-size: var(--font-size-xs, 0.7rem);
+  color: var(--text-secondary);
+}
+
+.olap-subscopes-details {
+  margin-top: 2px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 6px;
+  font-size: var(--font-size-xs, 0.7rem);
+}
+
+.olap-subscopes-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.olap-subscopes-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-subscope-node {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.olap-subscope-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.olap-subscope-values {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-secondary);
+}
+
+/* Metrics Expandable List */
+.olap-metrics-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.olap-metrics-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-metrics-filter {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.olap-metrics-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.olap-metrics-bulk-actions .olap-btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.olap-metrics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.olap-metric-card {
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.olap-metric-card.expanded {
+  border-color: var(--border-color);
+}
+
+.olap-metric-header {
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-xs, 0.74rem);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color 0.15s ease;
+}
+
+.olap-metric-header:hover {
+  background: var(--bg-tertiary);
+}
+
+.olap-metric-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.olap-metric-chevron.rotated {
+  transform: rotate(90deg);
+}
+
+.olap-metric-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.olap-metric-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.olap-metric-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--font-size-xs, 0.72rem);
+}
+
+.olap-metric-desc {
+  margin: 0;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.olap-metric-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+}
+
+.olap-metric-params-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.olap-param-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.olap-param-item {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.olap-param-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.olap-metric-sample {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px dashed var(--border-color);
+}
+
+.olap-metric-sample-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.olap-chat-canvas {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 20px;
+  background: var(--bg-primary);
+}
+
+.olap-welcome {
+  max-width: 680px;
+  margin: 48px auto 0;
+  text-align: center;
+}
+
+.olap-welcome h2 {
+  font-size: var(--font-size-lg, 1rem);
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.olap-welcome p {
+  font-size: var(--font-size-md, 0.8125rem);
+  color: var(--text-secondary);
+}
+
+.olap-starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.olap-chip {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: var(--font-size-sm, 0.75rem);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.olap-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent-hover);
+}
+
+.olap-messages {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.olap-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.olap-msg-user {
+  align-items: flex-end;
+}
+
+.olap-msg-assistant {
+  align-items: flex-start;
+}
+
+.olap-bubble {
+  max-width: 82%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  line-height: 1.45;
+  font-size: var(--font-size-md, 0.8125rem);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.olap-msg-user .olap-bubble {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-right: 3px solid var(--accent, #2563eb);
+  border-bottom-right-radius: 3px;
+}
+
+.olap-msg-assistant .olap-bubble {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent, #10b981);
+  border-bottom-left-radius: 3px;
+}
+
+.olap-bubble-denied {
+  border-color: var(--warning-border) !important;
+  border-left: 3px solid var(--warning-border) !important;
+  background: var(--warning-bg) !important;
+  color: var(--warning-text) !important;
+}
+
+.olap-task-details {
+  max-width: 82%;
+  font-size: calc(var(--font-size-md, 0.8125rem) * 0.78);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.olap-task-details.streaming {
+  color: var(--accent, #2563eb);
+}
+
+.olap-task-summary {
+  display: list-item;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline: none;
+}
+
+.olap-task-steps {
+  border-left: 1.5px solid var(--border-color);
+  padding-left: 8px;
+  margin-left: 3px;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-secondary);
+}
+
+.olap-task-thinking {
+  margin-top: 3px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.olap-task-stats {
+  margin-top: 2px;
+  opacity: 0.85;
+}
+
+.olap-viz-card {
+  width: 100%;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.olap-viz-empty {
+  padding: 12px 14px;
+  font-size: var(--font-size-sm, 0.75rem);
+  color: var(--text-muted);
+}
+
+.olap-viz-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.olap-viz-meta,
+.olap-viz-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.olap-badge {
+  font-size: var(--font-size-xs, 0.6875rem);
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--tenant-badge-bg);
+  border: 1px solid var(--tenant-badge-border);
+  color: var(--tenant-badge-text);
+}
+
+.olap-meta-text {
+  font-size: var(--font-size-xs, 0.6875rem);
+  color: var(--text-muted);
+}
+
+.olap-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-xs, 0.6875rem);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.olap-btn-ghost:hover {
+  background: var(--bg-tertiary);
+  border-color: var(--accent);
+}
+
+.olap-params-panel {
+  padding: 8px 12px;
+  font-size: var(--font-size-xs, 0.6875rem);
+  background: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.olap-viz-body {
+  padding: 12px;
+}
+
+.olap-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.olap-legend,
+.olap-pie-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+  font-size: var(--font-size-xs, 0.6875rem);
+}
+
+.olap-pie-wrap {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.olap-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.olap-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.olap-table-wrap {
+  overflow-x: auto;
+  max-height: 360px;
+}
+
+.olap-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm, 0.75rem);
+}
+
+.olap-table th,
+.olap-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.olap-table th {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-weight: 700;
+  position: sticky;
+  top: 0;
+}
+
+.olap-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.olap-kpi-tile {
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.olap-kpi-label {
+  font-size: var(--font-size-xs, 0.6875rem);
+  color: var(--text-muted);
+}
+
+.olap-kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  margin-top: 4px;
+  color: var(--text-primary);
+}
+
+.olap-error-banner {
+  padding: 8px 16px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: var(--font-size-sm, 0.75rem);
+  border-top: 1px solid var(--danger-border);
+}
+
+.olap-composer {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+
+.olap-composer-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.olap-locked-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  height: 100dvh;
+  text-align: center;
+  padding: 24px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+/* Main header "OLAP Analytics" link aligned with flat link-based header UI */
+.olap-launch-btn {
+  padding: 0.2rem 0.4rem;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: var(--font-size-md, 0.8125rem);
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.olap-launch-btn:hover {
+  background: var(--bg-tertiary);
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+.olap-auth-link {
+  text-decoration: none;
+  margin-top: 12px;
+}
+
+.olap-axis-line {
+  stroke: var(--border-color);
+  stroke-width: 1;
+}
+
+.olap-grid-line {
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.olap-axis-tick {
+  font-size: 10.5px;
+  fill: var(--text-secondary);
+}
+
+.olap-axis-title {
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--text-muted);
+}
+
+.olap-swatch-0 { background: #2563eb; }
+.olap-swatch-1 { background: #0ea5e9; }
+.olap-swatch-2 { background: #10b981; }
+.olap-swatch-3 { background: #f59e0b; }
+.olap-swatch-4 { background: #ef4444; }
+.olap-swatch-5 { background: #8b5cf6; }
+.olap-swatch-6 { background: #ec4899; }
+.olap-swatch-7 { background: #14b8a6; }

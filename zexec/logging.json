@@ -1,0 +1,8 @@
+{
+  "levels": {
+    "agent": "DETAIL",
+    "base": "INFO",
+    "runner.olap": "INFO"
+  },
+  "include_std": false
+}

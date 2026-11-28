@@ -1,0 +1,23 @@
+{
+  "reload_interval_minutes": 5,
+  "fileconfig": {
+    "directory": "",
+    "max_size_mb": 64,
+    "max_backups": 8,
+    "max_age_days": 28,
+    "compress": false,
+    "time_format": "2006-01-02T15:04:05Z07:00",
+    "field_separator": ""
+  },
+  "dbconfig": {
+    "connection_string": ""
+  },
+  "levels": {
+    "root": "WARNING"
+  },
+  "shorten_prefix_length": 1,
+  "code_forensics": true,
+  "time_format": "2006-01-02T15:04:05Z07:00",
+  "field_separator": "",
+  "include_std": true
+}

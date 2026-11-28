@@ -1,0 +1,276 @@
+{
+  "module": "hcprovider",
+  "tools": [
+    {
+      "name": "clinical_revenue_analysis",
+      "kind": "cube",
+      "title": "Clinical Revenue Analytical Cube",
+      "category": "Revenue",
+      "entity": "EncounterCharge",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=visit_facility_code>admission_facility_code",
+      "sample_prompt": "Compare hospital revenue by clinical department, monthly trend, payer category, state, or facility",
+      "description": "Composable single-table hospital clinical revenue cube. Slice additive charge counts, gross revenue, insurer-payable, patient-payable, discounts, and package-absorbed totals by 1 or 2 dimensions: department, month (trend), payer_category, patient_state, or facility_code for [start_date..end_date], :states, and :facilities.",
+      "cube": {
+        "table": "hcprovider_o_.encounter_charge",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "department",
+        "dimension_order": ["department", "month", "payer_category", "patient_state", "facility_code"],
+        "dimensions": {
+          "department": {
+            "label": "department",
+            "select": "COALESCE(service_item_department, 'GENERAL')",
+            "viz": "stacked_bar"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          },
+          "payer_category": {
+            "label": "payer_category",
+            "select": "COALESCE(care_rate_sheet_payer_category, 'UNSPECIFIED')",
+            "viz": "pie"
+          },
+          "patient_state": {
+            "label": "patient_state",
+            "select": "COALESCE(NULLIF(patient_state, ''), 'UNSPECIFIED')",
+            "viz": "bar"
+          },
+          "facility_code": {
+            "label": "facility_code",
+            "select": "COALESCE(NULLIF(visit_facility_code, ''), NULLIF(admission_facility_code, ''), 'UNSPECIFIED')",
+            "viz": "bar"
+          }
+        },
+        "measure_order": ["charge_count", "gross_revenue", "insurer_payable", "patient_payable", "discounts", "package_absorbed"],
+        "measures": {
+          "charge_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true
+          },
+          "gross_revenue": {
+            "agg": "SUM",
+            "column": "gross_amount",
+            "scale": 2,
+            "default_selected": true,
+            "primary": true
+          },
+          "insurer_payable": {
+            "agg": "SUM",
+            "column": "insurer_payable_amount",
+            "scale": 2,
+            "default_selected": true
+          },
+          "patient_payable": {
+            "agg": "SUM",
+            "column": "patient_payable_amount",
+            "scale": 2,
+            "default_selected": true
+          },
+          "discounts": {
+            "agg": "SUM",
+            "column": "discount_amount",
+            "scale": 2
+          },
+          "package_absorbed": {
+            "agg": "SUM",
+            "column": "package_covered_amount",
+            "scale": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "clinical_revenue_kpi",
+      "kind": "sql",
+      "title": "Clinical Revenue KPI",
+      "category": "Revenue",
+      "entity": "EncounterCharge",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=visit_facility_code>admission_facility_code",
+      "ui_representation": "kpi",
+      "sample_prompt": "Show hospital revenue KPI summary",
+      "description": "Hospital billing KPI scorecard (charges, unique patients, gross, discount, package covered, insurer payable, patient payable) for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COUNT(*) AS total_charges, COUNT(DISTINCT mdm_party_lineage_key) AS unique_patients, ROUND(CAST(COALESCE(SUM(gross_amount), 0) AS DECIMAL(18, 2)), 2) AS gross_revenue, ROUND(CAST(COALESCE(SUM(discount_amount), 0) AS DECIMAL(18, 2)), 2) AS discounts, ROUND(CAST(COALESCE(SUM(package_covered_amount), 0) AS DECIMAL(18, 2)), 2) AS package_absorbed, ROUND(CAST(COALESCE(SUM(insurer_payable_amount), 0) AS DECIMAL(18, 2)), 2) AS insurer_payable, ROUND(CAST(COALESCE(SUM(patient_payable_amount), 0) AS DECIMAL(18, 2)), 2) AS patient_payable FROM hcprovider_o_.encounter_charge WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE"
+    },
+    {
+      "name": "visits_by_setting_and_status",
+      "kind": "sql",
+      "title": "Visits by Setting & Status",
+      "category": "Clinical",
+      "entity": "Visit",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "setting", "y": "visit_count" },
+      "sample_prompt": "Show visits by clinical setting and status",
+      "description": "Clinical visit counts grouped by setting (OPD, ER, DAYCARE, TELEHEALTH) and status for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COALESCE(setting, 'OPD') AS setting, SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_visits, SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('SCHEDULED', 'CHECKED_IN', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS active_visits, SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled_visits, COUNT(*) AS total_visits FROM hcprovider_o_.visit WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_visits DESC"
+    },
+    {
+      "name": "doctor_workload_and_visits",
+      "kind": "sql",
+      "title": "Doctor Workload & Visits",
+      "category": "Clinical",
+      "entity": "Visit",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "defaults": { "limit": "15" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "grid",
+      "sample_prompt": "Show top doctors by patient visit workload",
+      "description": "Top consulting doctors ranked by visit count and unique patients seen for [start_date..end_date], :states, and :facilities, limit :limit.",
+      "sql": "SELECT TRIM(CONCAT(COALESCE(primary_doctor_first_name, ''), ' ', COALESCE(primary_doctor_last_name, 'Unassigned'))) AS doctor_name, COALESCE(primary_doctor_specialization, 'General') AS specialization, COUNT(*) AS visit_count, COUNT(DISTINCT mdm_party_lineage_key) AS unique_patients FROM hcprovider_o_.visit WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY visit_count DESC LIMIT :limit"
+    },
+    {
+      "name": "admissions_by_ward_and_surgery",
+      "kind": "sql",
+      "title": "Admissions by Ward & Surgery",
+      "category": "Inpatient",
+      "entity": "Admission",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "ward_class", "y": "surgical_admissions" },
+      "sample_prompt": "Break down inpatient admissions by ward class and surgery",
+      "description": "Inpatient admissions split into surgical vs non-surgical counts across ward classes (GENERAL, SEMI_PRIVATE, PRIVATE, ICU) for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COALESCE(ward_class, 'GENERAL') AS ward_class, SUM(CASE WHEN with_surgery = TRUE THEN 1 ELSE 0 END) AS surgical_admissions, SUM(CASE WHEN with_surgery = FALSE THEN 1 ELSE 0 END) AS medical_admissions, COUNT(*) AS total_admissions FROM hcprovider_o_.admission WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_admissions DESC"
+    },
+    {
+      "name": "admission_length_of_stay",
+      "kind": "sql",
+      "title": "Average Length of Stay",
+      "category": "Inpatient",
+      "entity": "Admission",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "bar",
+      "ui_config": { "x": "ward_class", "y": "avg_stay_days" },
+      "sample_prompt": "What is the average length of stay by ward class?",
+      "description": "Average inpatient length of stay in days and admission volume by ward class for [start_date..end_date], :states, and :facilities.",
+      "sql_by_dialect": {
+        "postgres": "SELECT COALESCE(ward_class, 'GENERAL') AS ward_class, ROUND(CAST(AVG(EXTRACT(EPOCH FROM (COALESCE(discharged_at, CURRENT_TIMESTAMP) - admitted_at)) / 86400.0) AS DECIMAL(18, 4)), 1) AS avg_stay_days, COUNT(*) AS admission_count FROM hcprovider_o_.admission WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY avg_stay_days DESC",
+        "mysql": "SELECT COALESCE(ward_class, 'GENERAL') AS ward_class, ROUND(CAST(AVG(TIMESTAMPDIFF(HOUR, admitted_at, COALESCE(discharged_at, CURRENT_TIMESTAMP)) / 24.0) AS DECIMAL(18, 4)), 1) AS avg_stay_days, COUNT(*) AS admission_count FROM hcprovider_o_.admission WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY avg_stay_days DESC"
+      }
+    },
+    {
+      "name": "orders_by_type_and_priority",
+      "kind": "sql",
+      "title": "Clinical Orders by Type & Priority",
+      "category": "Clinical",
+      "entity": "Order",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=visit_facility_code>admission_facility_code",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "order_type", "y": "routine_orders" },
+      "sample_prompt": "Show clinical orders by type and urgency priority",
+      "description": "Clinical order counts grouped by order_type (MEDICATION, LAB, RADIOLOGY, etc.) split by ROUTINE, URGENT, and STAT priority for [start_date..end_date], :states, and :facilities.",
+      "sql_by_dialect": {
+        "postgres": "SELECT COALESCE(order_type, 'OTHER') AS order_type, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'ROUTINE' THEN 1 ELSE 0 END) AS routine_orders, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'URGENT' THEN 1 ELSE 0 END) AS urgent_orders, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'STAT' THEN 1 ELSE 0 END) AS stat_orders, COUNT(*) AS total_orders FROM hcprovider_o_.\"order\" WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_orders DESC",
+        "mysql": "SELECT COALESCE(order_type, 'OTHER') AS order_type, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'ROUTINE' THEN 1 ELSE 0 END) AS routine_orders, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'URGENT' THEN 1 ELSE 0 END) AS urgent_orders, SUM(CASE WHEN UPPER(COALESCE(priority, '')) = 'STAT' THEN 1 ELSE 0 END) AS stat_orders, COUNT(*) AS total_orders FROM hcprovider_o_.`order` WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_orders DESC"
+      }
+    },
+    {
+      "name": "patient_demographics_by_gender_age",
+      "kind": "sql",
+      "title": "Patient Demographics by Sex",
+      "category": "Demographics",
+      "entity": "Visit",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "bar",
+      "ui_config": { "x": "sex", "y": "unique_patients" },
+      "sample_prompt": "Show patient visit demographics by sex and state",
+      "description": "Unique patients, total visits, and average patient age grouped by patient sex (M/F/T) for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COALESCE(NULLIF(patient_sex, ''), NULLIF(patient_gender, ''), 'UNSPECIFIED') AS sex, COUNT(DISTINCT mdm_party_lineage_key) AS unique_patients, COUNT(*) AS total_visits, ROUND(CAST(COALESCE(AVG(olap_subject_age_years), 0) AS DECIMAL(18, 4)), 1) AS avg_age_years FROM hcprovider_o_.visit WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_visits DESC"
+    },
+    {
+      "name": "coverage_preauth_by_payer",
+      "kind": "sql",
+      "title": "Coverage Pre-Auth by Payer",
+      "category": "Coverage",
+      "entity": "EncounterCoverage",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "FINANCE_ANALYST"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "defaults": { "limit": "15" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=admission_facility_code",
+      "ui_representation": "grid",
+      "sample_prompt": "Show insurance coverage pre-authorizations by payer",
+      "description": "Insurer/TPA coverage verification counts and pre-authorized approved amounts by payer and verification status for [start_date..end_date], :states, and :facilities, limit :limit.",
+      "sql": "SELECT COALESCE(payer_name, 'UNKNOWN') AS payer_name, COALESCE(verification_status, 'PENDING') AS verification_status, COUNT(*) AS coverage_count, ROUND(CAST(COALESCE(SUM(approved_amount), 0) AS DECIMAL(18, 2)), 2) AS total_approved_amount FROM hcprovider_o_.encounter_coverage WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY total_approved_amount DESC LIMIT :limit"
+    },
+    {
+      "name": "admissions_by_state_and_facility",
+      "kind": "sql",
+      "title": "Admissions by State & Facility",
+      "category": "Inpatient",
+      "entity": "Admission",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "CASE_MANAGER", "REVENUE_CYCLE_MGR", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=facility_code",
+      "ui_representation": "grid",
+      "ui_config": { "x": "state", "y": "total_admissions" },
+      "sample_prompt": "Drill down inpatient admissions by state, hospital facility, and surgical vs medical",
+      "description": "State-level and facility-level inpatient admissions breakdown (total, surgical, medical, active admitted, and discharged) for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COALESCE(NULLIF(patient_state, ''), 'UNSPECIFIED') AS state, COALESCE(NULLIF(facility_code, ''), 'UNSPECIFIED') AS facility_code, COUNT(*) AS total_admissions, SUM(CASE WHEN with_surgery = TRUE THEN 1 ELSE 0 END) AS surgical_admissions, SUM(CASE WHEN with_surgery = FALSE THEN 1 ELSE 0 END) AS medical_admissions, SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'DISCHARGED' THEN 1 ELSE 0 END) AS discharged_count, SUM(CASE WHEN UPPER(COALESCE(status, '')) <> 'DISCHARGED' THEN 1 ELSE 0 END) AS active_inpatient_count FROM hcprovider_o_.admission WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY total_admissions DESC"
+    },
+    {
+      "name": "outstandings_and_collections_by_state",
+      "kind": "sql",
+      "title": "Receivables & Collections by State",
+      "category": "Revenue",
+      "entity": "EncounterCharge",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "REVENUE_CYCLE_MGR", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "facilities": "facilities" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state,facilities=visit_facility_code>admission_facility_code",
+      "ui_representation": "grid",
+      "ui_config": { "x": "state", "y": "outstanding_receivables" },
+      "sample_prompt": "Show hospital revenue, settled collections, and outstanding receivables by state and facility",
+      "description": "State-level and facility-level billing, settled collections, and unbilled/pending outstanding receivables breakdown for [start_date..end_date], :states, and :facilities.",
+      "sql": "SELECT COALESCE(NULLIF(patient_state, ''), 'UNSPECIFIED') AS state, COALESCE(NULLIF(visit_facility_code, ''), NULLIF(admission_facility_code, ''), 'UNSPECIFIED') AS facility_code, COUNT(*) AS charge_count, ROUND(CAST(COALESCE(SUM(gross_amount), 0) AS DECIMAL(18, 2)), 2) AS gross_billed, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(billable_status, '')) IN ('SETTLED', 'INCLUDED_IN_PACKAGE') THEN insurer_payable_amount + patient_payable_amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS settled_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(billable_status, '')) IN ('UNBILLED', 'BILLED') THEN insurer_payable_amount + patient_payable_amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS outstanding_receivables FROM hcprovider_o_.encounter_charge WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY outstanding_receivables DESC, gross_billed DESC"
+    },
+    {
+      "name": "chief_complaints_by_state",
+      "kind": "sql",
+      "title": "Episodes & Chief Complaints by State",
+      "category": "Clinical",
+      "entity": "EpisodeOfCare",
+      "roles": ["ADMIN", "MANAGER", "CLINICAL_DIRECTOR", "WARD_SUPERVISOR", "CLINICIAN", "CASE_MANAGER", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=patient_state",
+      "ui_representation": "grid",
+      "ui_config": { "x": "state", "y": "episode_count" },
+      "sample_prompt": "Analyze patient episodes and chief complaints by state",
+      "description": "State-level breakdown of clinical episodes of care and presenting chief complaints/statuses for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(NULLIF(patient_state, ''), 'UNSPECIFIED') AS state, COALESCE(status, 'ACTIVE') AS episode_status, COUNT(*) AS episode_count, COUNT(DISTINCT mdm_party_lineage_key) AS unique_patients FROM hcprovider_o_.episode_of_care WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY episode_count DESC"
+    }
+  ]
+}

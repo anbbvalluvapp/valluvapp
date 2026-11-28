@@ -1,0 +1,68 @@
+services:
+  # Central Server Orchestrator (Gin REST API Gateway)
+  # Scalable service: container_name omitted to allow --scale thesvcs=N
+  thesvcs:
+    image: valluvapp/thesvcs:latest
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+      - ../../runtime/logging.json:/app/core/logging.json:ro
+      - ../../runtime/system.env:/app/core/system.env:ro
+    expose:
+      - "9280"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9280/health || exit 1"]
+      interval: 60s
+      timeout: 2s
+      retries: 2
+      start_period: 5s
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+  # Standalone OLAP Spool Loader (reads olap.* from OLTP DB, loads SCD2/MDM rows into OLAP <schema>_o_)
+  olaploader:
+    image: valluvapp/thesvcs:latest
+    command: ["loadolap"]
+    volumes:
+      - ../../runtime/logs:/app/logs
+      - ../../runtime/logging.json:/app/core/logging.json:ro
+      - ../../runtime/system.env:/app/core/system.env:ro
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+  # Nginx UI Instance 1 (Primary entry exposed on unprivileged host port 9180)
+  theui-1:
+    image: valluvapp/theui:latest
+    ports:
+      - "9180:80"
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+    depends_on:
+      thesvcs:
+        condition: service_healthy
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+  # Nginx UI Instance 2 (Secondary entry exposed on unprivileged host port 9181)
+  theui-2:
+    image: valluvapp/theui:latest
+    ports:
+      - "9181:80"
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+    depends_on:
+      thesvcs:
+        condition: service_healthy
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+networks:
+  anbbvanet:
+    name: anbbvanet
+    external: true

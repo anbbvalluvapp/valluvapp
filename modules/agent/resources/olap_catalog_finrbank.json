@@ -1,0 +1,250 @@
+{
+  "module": "finrbank",
+  "tools": [
+    {
+      "name": "accounts_analysis",
+      "kind": "cube",
+      "title": "Retail Accounts Analytical Cube",
+      "category": "Accounts",
+      "entity": "Account",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=branch_code",
+      "sample_prompt": "Compare account balances by account type, banking plan, state, branch, or status",
+      "description": "Composable single-table retail banking account cube. Slice additive account counts and current/available/hold balances by 1 or 2 dimensions: account_type, plan_name, customer_state, branch_code, sex, or status for [start_date..end_date], :states, and :branches.",
+      "cube": {
+        "table": "finrbank_o_.account",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "account_type",
+        "dimension_order": ["account_type", "plan_name", "customer_state", "branch_code", "sex", "status"],
+        "dimensions": {
+          "account_type": {
+            "label": "account_type",
+            "select": "COALESCE(account_type, 'OTHER')",
+            "viz": "bar"
+          },
+          "plan_name": {
+            "label": "plan_name",
+            "select": "COALESCE(plan_name, 'UNASSIGNED')",
+            "viz": "pie"
+          },
+          "customer_state": {
+            "label": "customer_state",
+            "select": "COALESCE(NULLIF(customer_state, ''), 'UNSPECIFIED')",
+            "viz": "bar"
+          },
+          "branch_code": {
+            "label": "branch_code",
+            "select": "COALESCE(NULLIF(branch_code, ''), 'UNASSIGNED')",
+            "viz": "bar"
+          },
+          "sex": {
+            "label": "sex",
+            "select": "COALESCE(NULLIF(customer_sex, ''), 'UNSPECIFIED')",
+            "viz": "bar"
+          },
+          "status": {
+            "label": "status",
+            "select": "COALESCE(status, 'ACTIVE')",
+            "viz": "bar"
+          }
+        },
+        "measure_order": ["account_count", "total_current_balance", "total_available_balance", "total_hold_balance"],
+        "measures": {
+          "account_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true
+          },
+          "total_current_balance": {
+            "agg": "SUM",
+            "column": "current_balance",
+            "scale": 2,
+            "default_selected": true,
+            "primary": true
+          },
+          "total_available_balance": {
+            "agg": "SUM",
+            "column": "available_balance",
+            "scale": 2,
+            "default_selected": true
+          },
+          "total_hold_balance": {
+            "agg": "SUM",
+            "column": "hold_balance",
+            "scale": 2,
+            "default_selected": true
+          }
+        }
+      }
+    },
+    {
+      "name": "bank_portfolio_kpi",
+      "kind": "sql",
+      "title": "Retail Bank Portfolio KPI",
+      "category": "Portfolio",
+      "entity": "Account",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=branch_code",
+      "ui_representation": "kpi",
+      "sample_prompt": "Show retail banking portfolio KPI summary",
+      "description": "Executive retail bank portfolio KPIs: active accounts, unique customers, current balance, available balance, and hold balance for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COUNT(*) AS total_accounts, COUNT(DISTINCT mdm_party_lineage_key) AS unique_customers, ROUND(CAST(COALESCE(SUM(current_balance), 0) AS DECIMAL(18, 2)), 2) AS total_current_balance, ROUND(CAST(COALESCE(SUM(available_balance), 0) AS DECIMAL(18, 2)), 2) AS total_available_balance, ROUND(CAST(COALESCE(SUM(hold_balance), 0) AS DECIMAL(18, 2)), 2) AS total_hold_balance FROM finrbank_o_.account WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE"
+    },
+    {
+      "name": "accounts_by_state_and_sex",
+      "kind": "sql",
+      "title": "Accounts by State, Branch & Sex",
+      "category": "Demographics",
+      "entity": "Account",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=branch_code",
+      "ui_representation": "grid",
+      "sample_prompt": "Break down bank accounts and balances by customer state, branch, and sex",
+      "description": "Customer and account portfolio breakdown (including unique customer counts) by customer_state, branch_code, and customer sex (M/F/T) for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(NULLIF(customer_state, ''), 'UNSPECIFIED') AS customer_state, COALESCE(NULLIF(branch_code, ''), 'UNASSIGNED') AS branch_code, COALESCE(NULLIF(customer_sex, ''), 'UNSPECIFIED') AS sex, COUNT(*) AS account_count, COUNT(DISTINCT mdm_party_lineage_key) AS unique_customers, ROUND(CAST(COALESCE(SUM(current_balance), 0) AS DECIMAL(18, 2)), 2) AS total_current_balance FROM finrbank_o_.account WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2, 3 ORDER BY total_current_balance DESC"
+    },
+    {
+      "name": "txn_volume_monthly_trend",
+      "kind": "sql",
+      "title": "Monthly Transaction Volume",
+      "category": "Transactions",
+      "entity": "TransactionLedger",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "line",
+      "ui_config": { "x": "month", "y": "total_volume" },
+      "sample_prompt": "Show monthly transaction volume trend",
+      "description": "Monthly transaction count and total transaction volume across [start_date..end_date], :states, and :branches.",
+      "sql_by_dialect": {
+        "postgres": "SELECT TO_CHAR(olap_event_date, 'YYYY-MM') AS month, ROUND(CAST(COALESCE(SUM(amount), 0) AS DECIMAL(18, 2)), 2) AS total_volume, COUNT(*) AS txn_count FROM finrbank_o_.transaction_ledger WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY TO_CHAR(olap_event_date, 'YYYY-MM'), olap_year_month ORDER BY olap_year_month ASC",
+        "mysql": "SELECT DATE_FORMAT(olap_event_date, '%Y-%m') AS month, ROUND(CAST(COALESCE(SUM(amount), 0) AS DECIMAL(18, 2)), 2) AS total_volume, COUNT(*) AS txn_count FROM finrbank_o_.transaction_ledger WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY DATE_FORMAT(olap_event_date, '%Y-%m'), olap_year_month ORDER BY olap_year_month ASC"
+      }
+    },
+    {
+      "name": "txn_by_category",
+      "kind": "sql",
+      "title": "Transactions by Category",
+      "category": "Transactions",
+      "entity": "TransactionLedger",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "txn_category", "y": "credit_amount" },
+      "sample_prompt": "Break down transactions by category and credit vs debit",
+      "description": "Transaction amounts split by CREDIT vs DEBIT across functional categories (DEPOSIT, WITHDRAWAL, TRANSFER, FEE, INTEREST, PENALTY) for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(txn_category, 'NORMAL') AS txn_category, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(txn_type, '')) = 'CREDIT' THEN amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS credit_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(txn_type, '')) = 'DEBIT' THEN amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS debit_amount, COUNT(*) AS txn_count FROM finrbank_o_.transaction_ledger WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY COALESCE(SUM(amount), 0) DESC"
+    },
+    {
+      "name": "credit_exposure_by_facility",
+      "kind": "sql",
+      "title": "Credit Exposure by Facility",
+      "category": "Credit",
+      "entity": "CreditDetail",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "bar",
+      "ui_config": { "x": "facility_type", "y": "total_limit" },
+      "sample_prompt": "Analyze credit facility limits by facility type",
+      "description": "Credit facility counts, total sanctioned limit, and average limit grouped by facility_type (AUTO, HOUSING, PERSONAL, BUSINESS, etc.) for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(facility_type, 'OTHER') AS facility_type, COUNT(*) AS facility_count, ROUND(CAST(COALESCE(SUM(limit_amount), 0) AS DECIMAL(18, 2)), 2) AS total_limit, ROUND(CAST(COALESCE(AVG(limit_amount), 0) AS DECIMAL(18, 4)), 2) AS avg_limit FROM finrbank_o_.credit_detail WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_limit DESC"
+    },
+    {
+      "name": "repayment_delinquency_status",
+      "kind": "sql",
+      "title": "Repayment Delinquency Status",
+      "category": "Credit",
+      "entity": "RepaymentSchedule",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "facility_type", "y": "paid_amount" },
+      "sample_prompt": "Show loan repayment schedule status and overdue amounts",
+      "description": "Repayment installment totals (principal+interest+fee due vs paid) and overdue counts by credit facility type for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(credit_detail_facility_type, 'OTHER') AS facility_type, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS paid_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'OVERDUE' THEN principal_due + interest_due + fee_due ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS overdue_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('DUE', 'PARTIAL') THEN principal_due + interest_due + fee_due - paid_amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS pending_due_amount, COUNT(*) AS installment_count FROM finrbank_o_.repayment_schedule WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY overdue_amount DESC, pending_due_amount DESC"
+    },
+    {
+      "name": "collateral_coverage_by_type",
+      "kind": "sql",
+      "title": "Collateral Coverage by Type",
+      "category": "Credit",
+      "entity": "Collateral",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "bar",
+      "ui_config": { "x": "collateral_type", "y": "total_assessed_value" },
+      "sample_prompt": "Show pledged collateral valuation by asset type",
+      "description": "Pledged collateral asset counts, total assessed valuation, and average valuation grouped by collateral_type (GOLD, PROPERTY, BEARER_BOND, etc.) for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(collateral_type, 'OTHER') AS collateral_type, COUNT(*) AS collateral_count, ROUND(CAST(COALESCE(SUM(assessed_value), 0) AS DECIMAL(18, 2)), 2) AS total_assessed_value, ROUND(CAST(COALESCE(AVG(assessed_value), 0) AS DECIMAL(18, 4)), 2) AS avg_assessed_value FROM finrbank_o_.collateral WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_assessed_value DESC"
+    },
+    {
+      "name": "term_deposit_maturity_summary",
+      "kind": "sql",
+      "title": "Term Deposit Maturity Summary",
+      "category": "Deposits",
+      "entity": "DepositDetail",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "grid",
+      "sample_prompt": "Summarize term deposit principal and maturity values",
+      "description": "Term deposit portfolio summary: deposit counts, principal locked, expected maturity payout, and early closure counts by account status and withdrawability for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(account_status, 'ACTIVE') AS account_status, partial_withdrawable, COUNT(*) AS deposit_count, ROUND(CAST(COALESCE(SUM(principal_amount), 0) AS DECIMAL(18, 2)), 2) AS total_principal, ROUND(CAST(COALESCE(SUM(expected_maturity_amount), 0) AS DECIMAL(18, 2)), 2) AS total_expected_maturity, SUM(CASE WHEN closed_on IS NOT NULL THEN 1 ELSE 0 END) AS early_closures FROM finrbank_o_.deposit_detail WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY total_principal DESC"
+    },
+    {
+      "name": "balance_velocity_by_month",
+      "kind": "sql",
+      "title": "Monthly Balance Velocity",
+      "category": "Portfolio",
+      "entity": "Account",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=branch_code",
+      "ui_representation": "line",
+      "ui_config": { "x": "month", "y": "net_balance_delta" },
+      "sample_prompt": "Show longitudinal net balance change velocity by month",
+      "description": "Longitudinal SCD2 net balance change velocity (SUM of olap_delta_current_balance) by month across [start_date..end_date], :states, and :branches.",
+      "sql_by_dialect": {
+        "postgres": "SELECT TO_CHAR(olap_event_date, 'YYYY-MM') AS month, ROUND(CAST(COALESCE(SUM(olap_delta_current_balance), 0) AS DECIMAL(18, 2)), 2) AS net_balance_delta, COUNT(*) AS balance_events FROM finrbank_o_.account WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ GROUP BY TO_CHAR(olap_event_date, 'YYYY-MM'), olap_year_month ORDER BY olap_year_month ASC",
+        "mysql": "SELECT DATE_FORMAT(olap_event_date, '%Y-%m') AS month, ROUND(CAST(COALESCE(SUM(olap_delta_current_balance), 0) AS DECIMAL(18, 2)), 2) AS net_balance_delta, COUNT(*) AS balance_events FROM finrbank_o_.account WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ GROUP BY DATE_FORMAT(olap_event_date, '%Y-%m'), olap_year_month ORDER BY olap_year_month ASC"
+      }
+    },
+    {
+      "name": "delinquency_and_outstandings_by_state",
+      "kind": "sql",
+      "title": "Delinquency & Outstandings by State",
+      "category": "Credit",
+      "entity": "RepaymentSchedule",
+      "roles": ["ADMIN", "MANAGER", "SALES_MANAGER", "CS_DIRECTOR", "CS_MANAGER", "BRANCH_MANAGER", "FINANCE_ANALYST", "CREDIT_UNDERWRITER", "COLLECTIONS_LEAD", "USER"],
+      "scope_bindings": { "states": "states", "branches": "branches" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=customer_state,branches=account_branch_code",
+      "ui_representation": "grid",
+      "ui_config": { "x": "customer_state", "y": "overdue_amount" },
+      "sample_prompt": "Show loan repayment collections, overdue delinquency, and pending outstandings by state and branch",
+      "description": "State-level and branch-level loan repayment collections, overdue delinquency, and pending outstandings for [start_date..end_date], :states, and :branches.",
+      "sql": "SELECT COALESCE(NULLIF(customer_state, ''), 'UNSPECIFIED') AS customer_state, COALESCE(NULLIF(account_branch_code, ''), 'UNSPECIFIED') AS branch_code, COUNT(*) AS installment_count, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS paid_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'OVERDUE' THEN principal_due + interest_due + fee_due ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS overdue_amount, ROUND(CAST(COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('DUE', 'PARTIAL') THEN principal_due + interest_due + fee_due - paid_amount ELSE 0 END), 0) AS DECIMAL(18, 2)), 2) AS pending_due_amount FROM finrbank_o_.repayment_schedule WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2 ORDER BY overdue_amount DESC, pending_due_amount DESC"
+    }
+  ]
+}

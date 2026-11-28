@@ -1,0 +1,241 @@
+{
+  "module": "hcpayer",
+  "tools": [
+    {
+      "name": "claims_analysis",
+      "kind": "cube",
+      "title": "Claims Analytical Cube",
+      "category": "Claims",
+      "entity": "Claim",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "CLAIMS_SUPERVISOR", "CLAIMS_MANAGER", "CLAIMS_ADJUSTER", "CS_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=service_state>dependent_state>subscriber_state|dependent_state>subscriber_state",
+      "sample_prompt": "Break down claims by status, monthly trend, diagnosis, provider, plan tier, age band, state, or sex",
+      "description": "Composable single-table healthcare claims cube. Slice additive claim counts, billed, allowed, paid, and member cost-share totals by 1 or 2 dimensions: status, month (trend), diagnosis (ICD-10), provider, plan_tier, age_band, service_state, member_state, or sex for [start_date..end_date] and :states.",
+      "cube": {
+        "table": "hcpayer_o_.claim",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "status",
+        "dimension_order": ["status", "month", "diagnosis", "provider", "plan_tier", "age_band", "service_state", "member_state", "sex"],
+        "dimensions": {
+          "status": {
+            "label": "status",
+            "select": "COALESCE(status, 'UNKNOWN')",
+            "viz": "bar"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          },
+          "diagnosis": {
+            "label": "icd10_code",
+            "select": "COALESCE(icd10_code, 'UNSPECIFIED')",
+            "default_limit": 10,
+            "viz": "bar"
+          },
+          "provider": {
+            "label": "provider_name",
+            "select": "COALESCE(provider_name, 'UNKNOWN')",
+            "default_limit": 15,
+            "viz": "grid"
+          },
+          "plan_tier": {
+            "label": "plan_tier",
+            "select": "COALESCE(policy_plan_tier, 'STANDARD')",
+            "viz": "stacked_bar"
+          },
+          "age_band": {
+            "label": "age_band",
+            "select": "CASE WHEN olap_subject_age_years IS NULL THEN 'Unknown' WHEN olap_subject_age_years < 18 THEN '0-17' WHEN olap_subject_age_years BETWEEN 18 AND 34 THEN '18-34' WHEN olap_subject_age_years BETWEEN 35 AND 49 THEN '35-49' WHEN olap_subject_age_years BETWEEN 50 AND 64 THEN '50-64' ELSE '65+' END",
+            "viz": "bar"
+          },
+          "service_state": {
+            "label": "service_state",
+            "select": "COALESCE(NULLIF(service_state, ''), COALESCE(NULLIF(dependent_state, ''), subscriber_state, 'UNSPECIFIED'))",
+            "viz": "grid"
+          },
+          "member_state": {
+            "label": "member_state",
+            "select": "COALESCE(NULLIF(dependent_state, ''), NULLIF(subscriber_state, ''), 'UNSPECIFIED')",
+            "viz": "grid"
+          },
+          "sex": {
+            "label": "sex",
+            "select": "COALESCE(NULLIF(dependent_sex, ''), NULLIF(subscriber_sex, ''), 'UNSPECIFIED')",
+            "viz": "bar"
+          }
+        },
+        "measure_order": ["claim_count", "total_billed", "total_allowed", "total_paid", "member_cost_share"],
+        "measures": {
+          "claim_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true
+          },
+          "total_billed": {
+            "agg": "SUM",
+            "column": "total_amount",
+            "scale": 2,
+            "default_selected": true,
+            "primary": true
+          },
+          "total_allowed": {
+            "agg": "SUM",
+            "column": "allowed_amount",
+            "scale": 2,
+            "default_selected": true
+          },
+          "total_paid": {
+            "agg": "SUM",
+            "column": "paid_amount",
+            "scale": 2,
+            "default_selected": true
+          },
+          "member_cost_share": {
+            "agg": "SUM",
+            "expr": "deductible_applied + copay_applied + coinsurance_applied",
+            "scale": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "claims_summary_kpi",
+      "kind": "sql",
+      "title": "Claims Summary KPI",
+      "category": "Claims",
+      "entity": "Claim",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "CLAIMS_SUPERVISOR", "CLAIMS_MANAGER", "CLAIMS_ADJUSTER", "CS_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=service_state>dependent_state>subscriber_state|dependent_state>subscriber_state",
+      "ui_representation": "kpi",
+      "sample_prompt": "Show overall claims KPI summary for this year",
+      "description": "Executive claims KPI scorecard (total claims, unique subscribers, billed, allowed, paid, paid_pct) for optional [start_date..end_date] and :states.",
+      "sql": "SELECT COUNT(*) AS total_claims, COUNT(DISTINCT mdm_party_lineage_key) AS unique_subscribers, ROUND(CAST(COALESCE(SUM(total_amount), 0) AS DECIMAL(18, 2)), 2) AS total_billed, ROUND(CAST(COALESCE(SUM(allowed_amount), 0) AS DECIMAL(18, 2)), 2) AS total_allowed, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS total_paid, ROUND(CAST(COALESCE(SUM(paid_amount), 0) * 100.0 / NULLIF(SUM(total_amount), 0) AS DECIMAL(18, 4)), 1) AS paid_pct FROM hcpayer_o_.claim WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE"
+    },
+    {
+      "name": "claim_line_by_benefit_category",
+      "kind": "sql",
+      "title": "Claim Lines by Benefit Category",
+      "category": "Benefits",
+      "entity": "ClaimLine",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "CLAIMS_SUPERVISOR", "CLAIMS_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=claim_service_state>dependent_state>subscriber_state|dependent_state>subscriber_state",
+      "ui_representation": "pie",
+      "ui_config": { "x": "benefit_category", "y": "paid_amount" },
+      "sample_prompt": "Show paid claim lines split by benefit category",
+      "description": "Claim line paid amounts and counts split by policy benefit category (INPATIENT, OUTPATIENT, PHARMACY, etc.) for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(benefit_category, 'UNMAPPED') AS benefit_category, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS paid_amount, COUNT(*) AS line_count FROM hcpayer_o_.claim_line WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY paid_amount DESC"
+    },
+    {
+      "name": "claim_adjudication_dwell",
+      "kind": "sql",
+      "title": "Claim Adjudication Dwell Time",
+      "category": "Operations",
+      "entity": "Claim",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "CLAIMS_SUPERVISOR", "CLAIMS_MANAGER", "CLAIMS_ADJUSTER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=service_state>dependent_state>subscriber_state|dependent_state>subscriber_state",
+      "ui_representation": "bar",
+      "ui_config": { "x": "stage", "y": "avg_dwell_hours" },
+      "sample_prompt": "How long do claims stay in each status before transitioning?",
+      "description": "Longitudinal SCD2 turnaround dwell time (avg hours) by prior claim status before transitioning for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(olap_prev_status, status, 'INITIAL') AS stage, COUNT(*) AS transitions, ROUND(CAST(COALESCE(AVG(olap_dwell_seconds), 0) / 3600.0 AS DECIMAL(18, 4)), 2) AS avg_dwell_hours FROM hcpayer_o_.claim WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_dwell_seconds IS NOT NULL GROUP BY 1 ORDER BY avg_dwell_hours DESC"
+    },
+    {
+      "name": "enrollment_premium_by_plan",
+      "kind": "sql",
+      "title": "Enrollment Premium by Plan",
+      "category": "Plans",
+      "entity": "Enrollment",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "SALES_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "defaults": { "status": "ACTIVE" },
+      "period_kind": "range",
+      "scope_columns": "states=subscriber_state",
+      "ui_representation": "bar",
+      "ui_config": { "x": "plan_name", "y": "total_premium" },
+      "sample_prompt": "Show active enrollment premiums by policy plan",
+      "description": "Enrollment count and total premium amount grouped by policy plan name for active effective-range overlap [start_date..end_date], enrollment status (default ACTIVE), and :states.",
+      "sql": "SELECT COALESCE(policy_plan_name, 'UNASSIGNED') AS plan_name, ROUND(CAST(COALESCE(SUM(premium_amount), 0) AS DECIMAL(18, 2)), 2) AS total_premium, COUNT(*) AS enrollment_count FROM hcpayer_o_.enrollment WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE AND UPPER(COALESCE(status, '')) = UPPER(:status) GROUP BY 1 ORDER BY total_premium DESC"
+    },
+    {
+      "name": "prior_auth_approval_rate",
+      "kind": "sql",
+      "title": "Prior Auth Approval Breakdown",
+      "category": "Authorizations",
+      "entity": "Authorization",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "CLAIMS_SUPERVISOR", "CLAIMS_MANAGER", "CLAIMS_ADJUSTER", "CS_MANAGER", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=dependent_state>subscriber_state",
+      "ui_representation": "pie",
+      "ui_config": { "x": "status", "y": "auth_count" },
+      "sample_prompt": "Show prior authorization approval breakdown",
+      "description": "Prior authorization request counts, estimated cost, and approved amount grouped by authorization status for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(status, 'PENDING') AS status, COUNT(*) AS auth_count, ROUND(CAST(COALESCE(SUM(estimated_cost), 0) AS DECIMAL(18, 2)), 2) AS total_estimated_cost, ROUND(CAST(COALESCE(SUM(approved_amount), 0) AS DECIMAL(18, 2)), 2) AS total_approved_amount FROM hcpayer_o_.authorization WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY auth_count DESC"
+    },
+    {
+      "name": "premium_billing_summary",
+      "kind": "sql",
+      "title": "Premium Billing Summary",
+      "category": "Billing",
+      "entity": "PremiumBill",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "SALES_MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=subscriber_state>broker_state",
+      "ui_representation": "bar",
+      "ui_config": { "x": "status", "y": "total_net_billed" },
+      "sample_prompt": "Show premium billing, collections, and commission summary by bill status",
+      "description": "Premium billing invoice counts, base premium, tax, net billed, collected paid amount, and accrued broker commission grouped by billing status for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(status, 'ISSUED') AS status, COUNT(*) AS bill_count, ROUND(CAST(COALESCE(SUM(base_premium), 0) AS DECIMAL(18, 2)), 2) AS total_base_premium, ROUND(CAST(COALESCE(SUM(tax_amount), 0) AS DECIMAL(18, 2)), 2) AS total_tax, ROUND(CAST(COALESCE(SUM(net_amount), 0) AS DECIMAL(18, 2)), 2) AS total_net_billed, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS total_collected, ROUND(CAST(COALESCE(SUM(commission_amount), 0) AS DECIMAL(18, 2)), 2) AS total_commission FROM hcpayer_o_.premium_bill WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY total_net_billed DESC"
+    },
+    {
+      "name": "broker_commission_by_agent",
+      "kind": "sql",
+      "title": "Broker Commissions by Agent",
+      "category": "Commissions",
+      "entity": "PremiumBill",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "SALES_MANAGER", "FINANCE_ANALYST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "defaults": { "limit": "15" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=subscriber_state>broker_state",
+      "ui_representation": "grid",
+      "ui_config": { "x": "agent_code", "y": "total_commission" },
+      "sample_prompt": "Show top insurance brokers and agents by collected premium and commission earned",
+      "description": "Broker and distribution agent performance ranking by billed installments, collected premium, average commission percentage, and total commission amount for [start_date..end_date] and :states, limit :limit.",
+      "sql": "SELECT COALESCE(NULLIF(broker_agent_code, ''), 'DIRECT') AS agent_code, COALESCE(NULLIF(broker_agency_name, ''), 'Direct / Non-Intermediated') AS agency_name, COALESCE(NULLIF(broker_channel, ''), 'DIRECT') AS channel, COUNT(*) AS bill_count, ROUND(CAST(COALESCE(SUM(base_premium), 0) AS DECIMAL(18, 2)), 2) AS total_base_premium, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS total_collected, ROUND(CAST(COALESCE(AVG(commission_pct), 0) AS DECIMAL(18, 4)), 2) AS avg_commission_pct, ROUND(CAST(COALESCE(SUM(commission_amount), 0) AS DECIMAL(18, 2)), 2) AS total_commission FROM hcpayer_o_.premium_bill WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2, 3 ORDER BY total_commission DESC, total_base_premium DESC LIMIT :limit"
+    },
+    {
+      "name": "premium_billing_by_cadence_and_state",
+      "kind": "sql",
+      "title": "Premium Billing by Cadence & State",
+      "category": "Billing",
+      "entity": "PremiumBill",
+      "roles": ["ADMIN", "MANAGER", "CLAIMS_DIRECTOR", "SALES_MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "BILLING_SPECIALIST", "USER"],
+      "scope_bindings": { "states": "states" },
+      "period_column": "olap_event_date",
+      "scope_columns": "states=subscriber_state>broker_state",
+      "ui_representation": "grid",
+      "ui_config": { "x": "state", "y": "total_net_billed" },
+      "sample_prompt": "Break down premium billing, collections, outstanding dues, and broker vs direct commissions by state and billing cadence",
+      "description": "State-level and temporal breakdown of premium billing by billing cadence (UPFRONT_FULL, HALF_YEARLY, QUARTERLY, MONTHLY) and distribution mode (BROKERED vs DIRECT), showing net billed, collected, outstanding balance, and commission for [start_date..end_date] and :states.",
+      "sql": "SELECT COALESCE(NULLIF(subscriber_state, ''), NULLIF(broker_state, ''), 'UNSPECIFIED') AS state, COALESCE(NULLIF(enrollment_billing_frequency, ''), 'UPFRONT_FULL') AS billing_frequency, CASE WHEN broker_id IS NOT NULL AND broker_id > 0 THEN 'BROKERED' ELSE 'DIRECT' END AS distribution_mode, COUNT(*) AS bill_count, ROUND(CAST(COALESCE(SUM(net_amount), 0) AS DECIMAL(18, 2)), 2) AS total_net_billed, ROUND(CAST(COALESCE(SUM(paid_amount), 0) AS DECIMAL(18, 2)), 2) AS total_collected, ROUND(CAST(COALESCE(SUM(GREATEST(net_amount - paid_amount, 0)), 0) AS DECIMAL(18, 2)), 2) AS outstanding_balance, ROUND(CAST(COALESCE(SUM(commission_amount), 0) AS DECIMAL(18, 2)), 2) AS total_commission FROM hcpayer_o_.premium_bill WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2, 3 ORDER BY total_net_billed DESC"
+    }
+  ]
+}

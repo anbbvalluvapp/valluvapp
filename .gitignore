@@ -1,0 +1,190 @@
+# ==========================================
+# Global / OS / IDE Fluff
+# ==========================================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+Ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# VS Code (Ignores general workspace fluff but keeps shared launch/settings configs)
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+!.vscode/code-workspace
+*.code-workspace
+
+# JetBrains (WebStorm, PyCharm, GoLand, etc.)
+.idea/
+*.iws
+*.iml
+*.ipr
+
+# Local History
+.history/
+
+# ==========================================
+# Node.js / React / HTML Frontend Fluff
+# ==========================================
+# Dependencies
+node_modules/
+jspm_packages/
+web_modules/
+
+# Build and Production outputs
+dist/
+build/
+out/
+.next/
+.nuxt/
+public/hot/
+html/dist/
+
+# Logs and diagnostic output
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Monorepo Caches and tooling artifacts (Turbo/Nx/Linters)
+.cache/
+.parcel-cache/
+.eslintcache
+.stylelintcache
+.prettiercache
+.tsbuildinfo
+.turbo/
+.nx/
+recording/
+
+# Testing and Coverage
+coverage/
+*.lcov
+.nyc_output/
+.jest/
+
+# Environment variables (Crucial to keep out of Git!)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*.env
+!.env.example
+
+# ==========================================
+# Python Components Fluff
+# ==========================================
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+python-env/
+pip-wheel-metadata/
+
+# Distribution / packaging
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Testing / Linting Caches
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints
+
+# ==========================================
+# Go (Golang) Components Fluff
+# ==========================================
+# Compiled binaries and package files
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go workspace localized configurations
+# go.work
+# go.work.sum
+
+# Output of go tool cover
+*.coverprofile
+
+# Delve debugger configuration/artifacts
+__debug_bin
+.delve/
+
+# Note: If your monorepo relies on vendoring Go modules locally, 
+# keep the next line commented out. Otherwise, uncomment it to ignore vendor directory.
+# vendor/
+
+# AnBB specific
+# ignore all logs and runtime folders
+logs/
+**/logs/
+*.log
+runtime
+runtime/
+**/runtime
+**/runtime/
+zexec/runtime/
+scratch/
+**/scratch/
+.claude/
+
+configs/
+zbuilds/
+.vscode/launch.json
+valluvapp
+ddls/
+**/ddls/
+.vscode/settings.json
+
+# Tenant hook deployment artifacts under tenants/deployments/
+tenants/deployments/
+tenants/*/*
+!tenants/*/*/
+!tenants/*/*.*
+tenants/*/*.exe

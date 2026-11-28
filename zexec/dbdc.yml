@@ -1,0 +1,96 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pg18pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/init-postgres.sql
+      - pgdata:/var/lib/postgresql
+    networks:
+      - anbbvanet
+
+  mysql:
+    image: mysql:9
+    environment:
+      MYSQL_ROOT_PASSWORD: mysql9pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./init-mysql.sql:/docker-entrypoint-initdb.d/init-mysql.sql
+      - mysqldata:/var/lib/mysql
+    networks:
+      - anbbvanet
+
+  mariadb:
+    image: mariadb:13
+    environment:
+      MYSQL_ROOT_PASSWORD: maria13pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "3316:3306"
+    volumes:
+      - ./init-mariadb.sql:/docker-entrypoint-initdb.d/init-mariadb.sql
+      - mariadbdata:/var/lib/mysql
+    networks:
+      - anbbvanet
+
+  lpostgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pg18pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "5532:5432"
+    volumes:
+      - ./init-lpostgres.sql:/docker-entrypoint-initdb.d/init-postgres.sql
+      - lpgdata:/var/lib/postgresql
+    networks:
+      - anbbvanet
+
+  lmysql:
+    image: mysql:9
+    environment:
+      MYSQL_ROOT_PASSWORD: mysql9pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "3406:3306"
+    volumes:
+      - ./init-lmysql.sql:/docker-entrypoint-initdb.d/init-mysql.sql
+      - lmysqldata:/var/lib/mysql
+    networks:
+      - anbbvanet
+
+  lmariadb:
+    image: mariadb:13
+    environment:
+      MYSQL_ROOT_PASSWORD: maria13pwd
+      TZ: Asia/Kolkata
+    ports:
+      - "3416:3306"
+    volumes:
+      - ./init-lmariadb.sql:/docker-entrypoint-initdb.d/init-mysql.sql
+      - lmariadbdata:/var/lib/mysql
+    networks:
+      - anbbvanet
+
+volumes:
+  pgdata:
+  mysqldata:
+  lpgdata:
+  lmysqldata:
+  mariadbdata:
+  lmariadbdata:
+
+networks:
+  anbbvanet:
+    name: anbbvanet
+    external: true
+
