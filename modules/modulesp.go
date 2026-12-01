@@ -93,29 +93,27 @@ func loadTenant(ctx context.Context, tenantMnemonic string, asOf time.Time) (ten
 	return
 }
 
-func validateCredentials(ctx context.Context, mnemonic, userId, password string) (*common.User, core.Err) {
-	now := time.Now()
+type latestPasswordRecord struct {
+	Id           uint64
+	PasswordHash string
+	Till         *time.Time
+	UserPK       uint64
+	FirstName    string
+	LastName     string
+	Mnemonic     string
+}
 
-	// 2. Build the complex search spec
-	// Added "projection" arrays to limit columns retrieved.
+func fetchLatestPasswordRecord(ctx context.Context, mnemonic, userId string) (*latestPasswordRecord, core.Err) {
+	today := core.ToDate(time.Now().UTC())
+
 	spec := map[string]any{
 		"root": map[string]any{
 			"type":       "UserPassword",
-			"projection": []string{"PasswordHash"},
+			"projection": []string{"Id", "PasswordHash", "Since", "Till"},
 			"where": map[string]any{
-				"and": []any{
-					map[string]any{
-						"or": []any{
-							map[string]any{"op": "isnull", "field": "Since"},
-							map[string]any{"op": "lte", "field": "Since", "value": now},
-						},
-					},
-					map[string]any{
-						"or": []any{
-							map[string]any{"op": "isnull", "field": "Till"},
-							map[string]any{"op": "gte", "field": "Till", "value": now},
-						},
-					},
+				"or": []any{
+					map[string]any{"op": "isnull", "field": "Since"},
+					map[string]any{"op": "lte", "field": "Since", "value": today},
 				},
 			},
 			"joins": map[string]any{
@@ -128,13 +126,13 @@ func validateCredentials(ctx context.Context, mnemonic, userId, password string)
 							map[string]any{
 								"or": []any{
 									map[string]any{"op": "isnull", "field": "Since"},
-									map[string]any{"op": "lte", "field": "Since", "value": now},
+									map[string]any{"op": "lte", "field": "Since", "value": today},
 								},
 							},
 							map[string]any{
 								"or": []any{
 									map[string]any{"op": "isnull", "field": "Till"},
-									map[string]any{"op": "gte", "field": "Till", "value": now},
+									map[string]any{"op": "gte", "field": "Till", "value": today},
 								},
 							},
 						},
@@ -149,13 +147,13 @@ func validateCredentials(ctx context.Context, mnemonic, userId, password string)
 									map[string]any{
 										"or": []any{
 											map[string]any{"op": "isnull", "field": "Since"},
-											map[string]any{"op": "lte", "field": "Since", "value": now},
+											map[string]any{"op": "lte", "field": "Since", "value": today},
 										},
 									},
 									map[string]any{
 										"or": []any{
 											map[string]any{"op": "isnull", "field": "Till"},
-											map[string]any{"op": "gte", "field": "Till", "value": now},
+											map[string]any{"op": "gte", "field": "Till", "value": today},
 										},
 									},
 								},
@@ -167,25 +165,20 @@ func validateCredentials(ctx context.Context, mnemonic, userId, password string)
 		},
 	}
 
-	// 3. Marshal the spec into the request body
 	reqBody, err := json.Marshal(spec)
 	if err != nil {
 		return nil, core.AsErr(core.ErrSystem, fmt.Errorf("failed to marshal search spec: %w", err))
 	}
 
-	// 4. Execute the complex search via POST /library/
-	req := &Request{
+	resp := coreModule.Execute(ctx, &Request{
 		Path:   "/library/",
 		Method: http.MethodPost,
 		Body:   reqBody,
-	}
-
-	resp := coreModule.Execute(ctx, req)
+	})
 	if resp.Error != nil {
 		return nil, core.AsErr(core.ErrSystem, resp.Error)
 	}
 
-	// 5. Parse the projected flattened data
 	respBytes, err := json.Marshal(resp.Payload)
 	if err != nil {
 		return nil, core.AsErr(core.ErrSystem, fmt.Errorf("failed to process response payload: %w", err))
@@ -207,73 +200,199 @@ func validateCredentials(ctx context.Context, mnemonic, userId, password string)
 		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials or user not found"))
 	}
 
-	record := results[0]
-
-	pwdHash, _ := record["PasswordHash"].(string)
-	fName, _ := record["User_FirstName"].(string)
-	lName, _ := record["User_LastName"].(string)
-	tMnemonic, _ := record["Tenant_Mnemonic"].(string)
-
-	var uId uint64
-	switch v := record["User_Id"].(type) {
-	case float64:
-		uId = uint64(v)
-	case uint64:
-		uId = v
-	case int64:
-		uId = uint64(v)
+	// Pick the latest UserPassword row (highest primary key Id)
+	var latest *latestPasswordRecord
+	for _, rec := range results {
+		rowId := core.Extract[uint64](rec["Id"])
+		if latest == nil || rowId > latest.Id {
+			latest = &latestPasswordRecord{
+				Id:           rowId,
+				PasswordHash: core.Extract[string](rec["PasswordHash"]),
+				Till:         core.Extract[*time.Time](rec["Till"]),
+				UserPK:       core.Extract[uint64](rec["User_Id"]),
+				FirstName:    core.Extract[string](rec["User_FirstName"]),
+				LastName:     core.Extract[string](rec["User_LastName"]),
+				Mnemonic:     core.Extract[string](rec["Tenant_Mnemonic"]),
+			}
+		}
 	}
 
-	if tMnemonic != mnemonic || pwdHash != common.HashWithSHA256(password) {
-		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials"))
+	if latest == nil {
+		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials or user not found"))
 	}
+	return latest, nil
+}
 
+func hydrateUserRoleAndPrefs(u *coremodel.User, userId, mnemonic string) (string, map[string]any) {
 	var uRole string
 	var uPrefs map[string]any
-	if uId > 0 {
-		uResp := coreModule.Execute(ctx, &Request{
-			Path:         fmt.Sprintf("u/%d", uId),
-			Method:       http.MethodGet,
-			Params:       map[string][]string{"depth": {"1"}},
-			HydrateDepth: 1,
-		})
-		if uResp != nil && uResp.StatusCode == http.StatusOK && uResp.Payload != nil {
-			if users, _, uerr := Extract[coremodel.User](uResp.Payload); uerr == nil && len(users) > 0 && users[0] != nil {
-				u := users[0]
-				if len(u.Preferences) > 0 {
-					uPrefs = map[string]any(u.Preferences)
-				}
-				switch {
-				case u.HasRole(coremodel.UserRoleAdmin):
-					uRole = coremodel.UserRoleAdmin
-				case u.HasRole(coremodel.UserRoleManager):
-					uRole = coremodel.UserRoleManager
-				default:
-					for _, r := range u.Roles {
-						if r != nil && r.IsActive() && strings.TrimSpace(r.Code) != "" {
-							uRole = strings.ToUpper(strings.TrimSpace(r.Code))
-							break
-						}
-					}
+	if u != nil {
+		if len(u.Preferences) > 0 {
+			uPrefs = map[string]any(u.Preferences)
+		}
+		switch {
+		case u.HasRole(coremodel.UserRoleAdmin):
+			uRole = coremodel.UserRoleAdmin
+		case u.HasRole(coremodel.UserRoleManager):
+			uRole = coremodel.UserRoleManager
+		default:
+			for _, r := range u.Roles {
+				if r != nil && r.IsActive() && strings.TrimSpace(r.Code) != "" {
+					uRole = strings.ToUpper(strings.TrimSpace(r.Code))
+					break
 				}
 			}
 		}
 	}
 	if uRole == "" {
-		if strings.EqualFold(userId, tMnemonic) {
+		if strings.EqualFold(userId, mnemonic) {
 			uRole = coremodel.UserRoleAdmin
 		} else {
 			uRole = coremodel.UserRoleUser
 		}
 	}
+	return uRole, uPrefs
+}
+
+func fetchHydratedUser(ctx context.Context, path string) *coremodel.User {
+	uResp := coreModule.Execute(ctx, &Request{
+		Path:         path,
+		Method:       http.MethodGet,
+		Params:       map[string][]string{"depth": {"1"}},
+		HydrateDepth: 1,
+	})
+	if uResp != nil && uResp.StatusCode == http.StatusOK && uResp.Payload != nil {
+		if users, _, uerr := Extract[coremodel.User](uResp.Payload); uerr == nil && len(users) > 0 && users[0] != nil {
+			return users[0]
+		}
+	}
+	return nil
+}
+
+func validateCredentials(ctx context.Context, mnemonic, userId, password string) (*common.User, core.Err) {
+	latest, cerr := fetchLatestPasswordRecord(ctx, mnemonic, userId)
+	if cerr != nil {
+		return nil, cerr
+	}
+
+	if latest.Mnemonic != mnemonic || !strings.EqualFold(latest.PasswordHash, common.HashWithSHA256(password)) {
+		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials"))
+	}
+
+	today := core.ToDate(time.Now().UTC())
+	if latest.Till != nil && today.After(core.ToDate(latest.Till.UTC())) {
+		return nil, core.AsErr(common.ErrPasswordExpired, "Password has expired. Please change your password.")
+	}
+
+	var u *coremodel.User
+	if latest.UserPK > 0 {
+		u = fetchHydratedUser(ctx, fmt.Sprintf("u/%d", latest.UserPK))
+	}
+	uRole, uPrefs := hydrateUserRoleAndPrefs(u, userId, latest.Mnemonic)
 
 	return &common.User{
-		Id:          uId,
-		Mnemonic:    tMnemonic,
-		UserID:      userId,
-		Username:    fName + " " + lName,
-		Role:        uRole,
-		Preferences: uPrefs,
+		Id:           latest.UserPK,
+		Mnemonic:     latest.Mnemonic,
+		UserID:       userId,
+		Username:     latest.FirstName + " " + latest.LastName,
+		Role:         uRole,
+		AuthProvider: core.AUTH_MODE_LOCAL,
+		Preferences:  uPrefs,
 	}, nil
+}
 
+func resolveSSOUser(ctx context.Context, mnemonic, candidateUserID, email string) (*common.User, core.Err) {
+	candidateUserID = strings.TrimSpace(candidateUserID)
+	email = strings.TrimSpace(email)
+	if candidateUserID == "" && email == "" {
+		return nil, core.AsErr(common.ErrAuthentication, "SSO token missing user identifier")
+	}
+
+	var u *coremodel.User
+	if candidateUserID != "" {
+		u = fetchHydratedUser(ctx, "u/UserId="+candidateUserID)
+	}
+	if u == nil && email != "" {
+		u = fetchHydratedUser(ctx, "u/Email="+email)
+	}
+	if u == nil {
+		return nil, core.AsErr(common.ErrAuthentication, fmt.Sprintf("user %q is not provisioned in tenant %q", candidateUserID, mnemonic))
+	}
+	today := core.ToDate(time.Now().UTC())
+	if !u.IsActive() || !u.IsBetween(today) {
+		return nil, core.AsErr(common.ErrAuthentication, fmt.Sprintf("user %q is inactive or expired", u.UserId))
+	}
+
+	uRole, uPrefs := hydrateUserRoleAndPrefs(u, u.UserId, mnemonic)
+	return &common.User{
+		Id:           u.Id,
+		Mnemonic:     mnemonic,
+		UserID:       u.UserId,
+		Username:     strings.TrimSpace(u.FirstName + " " + u.LastName),
+		Role:         uRole,
+		AuthProvider: core.AUTH_MODE_OIDC,
+		Preferences:  uPrefs,
+	}, nil
+}
+
+func changePassword(ctx context.Context, mnemonic, userId, currentPassword, newPassword string) (time.Time, core.Err) {
+	userId = strings.TrimSpace(userId)
+	if userId == "" || currentPassword == "" || newPassword == "" {
+		return time.Time{}, core.AsErr(common.ErrInvalidData, "userId, currentPassword, and newPassword are required")
+	}
+	if len(newPassword) < 8 {
+		return time.Time{}, core.AsErr(common.ErrInvalidData, "New password must be at least 8 characters long")
+	}
+
+	latest, cerr := fetchLatestPasswordRecord(ctx, mnemonic, userId)
+	if cerr != nil {
+		return time.Time{}, cerr
+	}
+	if latest.Mnemonic != mnemonic || !strings.EqualFold(latest.PasswordHash, common.HashWithSHA256(currentPassword)) {
+		return time.Time{}, core.AsErr(common.ErrAuthentication, "Current password is incorrect")
+	}
+
+	tenant, tok := core.GetValue(ctx, coremodel.TenantKey)
+	if !tok || tenant.GetId() == 0 {
+		return time.Time{}, core.AsErr(common.ErrInvalidTenant, mnemonic)
+	}
+
+	ctx = core.WithUserId(ctx, userId)
+	userRef := &coremodel.User{}
+	userRef.Id = latest.UserPK
+
+	// Since/Till defaulting, capping, hash-reuse check, and end-dating of prior
+	// active passwords are enforced centrally by userPasswordLifecycleHook.
+	pwdEntity, cerr := dmodelcore.New(userId, func(p *coremodel.UserPassword) core.Err {
+		p.User = userRef
+		p.Tenant = &tenant
+		p.PasswordHash = common.HashWithSHA256(newPassword)
+		return nil
+	})
+	if cerr != nil {
+		return time.Time{}, cerr
+	}
+
+	body, err := json.Marshal(pwdEntity)
+	if err != nil {
+		return time.Time{}, core.AsErr(core.ErrSystem, err)
+	}
+	resp := coreModule.Execute(ctx, &Request{
+		Path:   "/user_password",
+		Method: http.MethodPost,
+		Body:   body,
+	})
+	if resp == nil || resp.Error != nil {
+		if resp != nil && resp.Error != nil {
+			if ce, ok := resp.Error.(core.Err); ok {
+				return time.Time{}, ce
+			}
+			return time.Time{}, core.AsErr(core.ErrSystem, resp.Error)
+		}
+		return time.Time{}, core.AsErr(core.ErrSystem, "failed to save new password")
+	}
+	if created, ok := resp.Payload.(*coremodel.UserPassword); ok && created != nil && created.Till != nil {
+		return *created.Till, nil
+	}
+	return core.ToDate(time.Now().UTC()).AddDate(0, 0, core.ResolvePasswordValidityDays(ctx)), nil
 }

@@ -1,6 +1,7 @@
 package thesvcs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,6 +54,18 @@ func isModuleAllowedForTenant(c *gin.Context, moduleName string) bool {
 	return false
 }
 
+func isSecureRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	return c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+}
+
+func setScopedCookie(c *gin.Context, name, value string, maxAge int, path string) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(name, value, maxAge, path, "", isSecureRequest(c), true)
+}
+
 // renewSessionIfEligible inspects claims and reissues the auth_token cookie and X-Session-TTL header
 // if remaining time is <= 5 minutes. Called right before response transmission.
 func renewSessionIfEligible(c *gin.Context) {
@@ -67,12 +80,20 @@ func renewSessionIfEligible(c *gin.Context) {
 
 	remaining := time.Until(claims.ExpiresAt.Time)
 	if remaining > 0 && remaining <= 5*time.Minute {
-		if newToken, err := common.GenerateToken(c.Request.Context(), claims.UserId, claims.UserName, 15*time.Minute, claims.SessionId); err == nil {
-			cookiePath := "/api/" + claims.Mnemonic
-			if claims.Mnemonic == "" {
-				cookiePath = "/"
-			}
-			c.SetCookie("auth_token", newToken, 900, cookiePath, "", true, true)
+		realm := claims.Realm
+		if realm == "" {
+			realm = core.REALM_APP
+		}
+		cookieName := "auth_token"
+		cookiePath := "/api/" + claims.Mnemonic
+		if realm == core.REALM_ADMIN {
+			cookieName = adminCookieName
+			cookiePath = "/api/" + claims.Mnemonic + "/admin"
+		} else if claims.Mnemonic == "" {
+			cookiePath = "/"
+		}
+		if newToken, err := common.GenerateTokenWithRealm(c.Request.Context(), claims.UserId, claims.UserName, 15*time.Minute, claims.SessionId, claims.AuthProvider, realm); err == nil {
+			setScopedCookie(c, cookieName, newToken, 900, cookiePath)
 			c.Header("X-Session-TTL", "900")
 			c.Header("Access-Control-Expose-Headers", "X-Session-TTL")
 		}
@@ -311,6 +332,10 @@ func handleTenantInfo(c *gin.Context) {
 		c.JSON(http.StatusNotFound, asErrorH("Tenant not found"))
 		return
 	}
+	authMode := core.AUTH_MODE_LOCAL
+	if cfg, cok := core.GetTenantConfig(ctx); cok {
+		authMode = cfg.GetAuthMode()
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"Id":            tenant.Id,
 		"Mnemonic":      tenant.Mnemonic,
@@ -319,6 +344,7 @@ func handleTenantInfo(c *gin.Context) {
 		"Active":        tenant.Active,
 		"Since":         tenant.Since,
 		"Till":          tenant.Till,
+		"AuthMode":      authMode,
 		"LimitPerFetch": getTenantLimitPerFetch(ctx),
 		"PageSize":      getTenantDefaultPageSize(ctx),
 	})
@@ -542,6 +568,34 @@ func handleCRUD(c *gin.Context) {
 			c.JSON(http.StatusMethodNotAllowed, asErrorH("Direct HTTP mutations on tenant entity are not permitted"))
 			return
 		}
+		if strings.EqualFold(moduleName, "core") {
+			if ok, errMsg := checkBusinessCorePath(c.Request.Method, cleanPath); !ok {
+				c.JSON(http.StatusForbidden, asErrorH(errMsg))
+				return
+			}
+			// Cap UserGroup read-only hydration at depth=1 so User.Passwords (depth=2) never hydrates
+			if c.Request.Method == http.MethodGet && isUserGroupReadOnlyPath(cleanPath) {
+				q := c.Request.URL.Query()
+				d, derr := strconv.Atoi(q.Get("depth"))
+				if derr != nil || d < 0 || d > 1 {
+					q.Set("depth", "1")
+					c.Request.URL.RawQuery = q.Encode()
+				}
+			}
+			// Inspect POST /library spec body so admin-only entities cannot be queried via /library
+			if c.Request.Method == http.MethodPost && (cleanPath == "library" || strings.HasPrefix(cleanPath, "library/")) && c.Request.Body != nil {
+				bodyBytes, err := io.ReadAll(c.Request.Body)
+				if err != nil {
+					c.JSON(http.StatusUnprocessableEntity, asErrorH(err.Error()))
+					return
+				}
+				c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				if ok, errMsg := validateBusinessCoreLibrarySpec(bodyBytes); !ok {
+					c.JSON(http.StatusForbidden, asErrorH(errMsg))
+					return
+				}
+			}
+		}
 		processCRUD(path, c, mod)
 		return
 	}
@@ -590,9 +644,24 @@ func handleAuthentication(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, asErrorH(core.MNEMONIC))
 		return
 	}
+	if core.IsTenantAdminUser(creds.UserId, creds.Mnemonic) {
+		c.JSON(http.StatusForbidden, asErrorH("Tenant administrator must sign in via /:mnemonic/theadmin/"))
+		return
+	}
+	if cfg, ok := core.GetTenantConfig(c.Request.Context()); ok && cfg.GetAuthMode() == core.AUTH_MODE_OIDC {
+		c.JSON(http.StatusForbidden, asErrorH("Local password login is disabled for this tenant. Please sign in with SSO."))
+		return
+	}
 
 	user, err := modules.ValidateCredentials(c.Request.Context(), creds.Mnemonic, creds.UserId, creds.Password)
 	if err != nil {
+		if err.Code() == common.ErrPasswordExpired {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": "Password has expired. Please change your password.",
+				"code":  "PASSWORD_EXPIRED",
+			})
+			return
+		}
 		c.Status(http.StatusUnauthorized)
 		return
 	}
@@ -602,7 +671,7 @@ func handleAuthentication(c *gin.Context) {
 
 	// Set the token in a tenant-scoped HttpOnly cookie (900 seconds = 15 minutes)
 
-	c.SetCookie("auth_token", token, 900, "/api/"+creds.Mnemonic, "", true, true)
+	setScopedCookie(c, "auth_token", token, 900, "/api/"+creds.Mnemonic)
 	c.Header("X-Session-TTL", "900")
 	c.Header("Access-Control-Expose-Headers", "X-Session-TTL")
 	c.Set(core.MNEMONIC, creds.Mnemonic)
@@ -621,6 +690,56 @@ func handleAuthentication(c *gin.Context) {
 			"longRunningService": "/api/:mnemonic/lr/s/:module",
 			"info":               "/api/:mnemonic/i/:module",
 		},
+	})
+}
+
+func clearAuthCookie(c *gin.Context, mnemonic string) {
+	setScopedCookie(c, "auth_token", "", -1, "/api/"+mnemonic)
+}
+
+func handleChangePassword(c *gin.Context) {
+	mnemonic := c.Param(core.MNEMONIC)
+	var req struct {
+		Mnemonic        string `json:"mnemonic"`
+		UserId          string `json:"userId"`
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, asErrorH(err.Error()))
+		return
+	}
+	if req.Mnemonic != "" && mnemonic != req.Mnemonic {
+		c.JSON(http.StatusBadRequest, asErrorH(core.MNEMONIC))
+		return
+	}
+	if core.IsTenantAdminUser(req.UserId, mnemonic) {
+		c.JSON(http.StatusForbidden, asErrorH("Tenant administrator password must be changed via /:mnemonic/theadmin/"))
+		return
+	}
+	if cfg, ok := core.GetTenantConfig(c.Request.Context()); ok && cfg.GetAuthMode() == core.AUTH_MODE_OIDC {
+		c.JSON(http.StatusForbidden, asErrorH("Local password changes are disabled for SSO tenants"))
+		return
+	}
+
+	validTill, cerr := modules.ChangePassword(c.Request.Context(), mnemonic, req.UserId, req.CurrentPassword, req.NewPassword)
+	if cerr != nil {
+		status, msg := cerr.ForHttp()
+		if status == 0 {
+			status = http.StatusBadRequest
+		}
+		if strings.TrimSpace(msg) == "" {
+			msg = cerr.Error()
+		}
+		c.JSON(status, asErrorH(msg))
+		return
+	}
+
+	// Revoke active session cookie so user must re-authenticate with the new password
+	clearAuthCookie(c, mnemonic)
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "ok",
+		"validTill": validTill.Format(time.DateOnly),
 	})
 }
 
@@ -695,6 +814,15 @@ func createGinEngine(c common.GinConfig) (*gin.Engine, string) {
 	credsg := r.Group(apiRouteRoot + "/creds")
 	credsg.Use(initializeContextMiddleware)
 	credsg.POST("", handleAuthentication)
+	credsg.POST("/change-password", handleChangePassword)
+
+	authg := r.Group(apiRouteRoot + "/auth")
+	authg.Use(initializeContextMiddleware)
+	authg.GET("/config", handleAuthConfig)
+	authg.GET("/oidc/login", handleOIDCLogin)
+	authg.GET("/oidc/callback", handleOIDCCallback)
+	authg.GET("/session", validateIdentityMiddleware, handleAuthSession)
+	authg.POST("/logout", handleAuthLogout)
 
 	svcg := r.Group(apiRouteRoot + "/s")
 	svcg.Use(initializeContextMiddleware, validateIdentityMiddleware, setupPersistenceMiddleware)

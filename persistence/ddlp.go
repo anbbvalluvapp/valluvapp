@@ -232,5 +232,21 @@ func (e *RepositoryEngine) generateDDLForSchema(ctx context.Context, schema *dmo
 		}
 	}
 
-	return statements, nil
+	return deduplicateAuditFunctions(statements), nil
+}
+
+func deduplicateAuditFunctions(statements []string) []string {
+	seenFns := make(map[string]bool)
+	out := make([]string, 0, len(statements))
+	for _, stmt := range statements {
+		trimmed := strings.TrimSpace(stmt)
+		if strings.HasPrefix(trimmed, "CREATE OR REPLACE FUNCTION ") {
+			if seenFns[trimmed] {
+				continue
+			}
+			seenFns[trimmed] = true
+		}
+		out = append(out, stmt)
+	}
+	return out
 }

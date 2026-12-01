@@ -68,11 +68,6 @@ type ManageTenant struct {
 
 const SINCE_TILL_FORMAT = time.DateOnly
 
-// DEFAULT_PASSWORD_VALIDITY_DAYS is how long a freshly issued password
-// remains within its effective window before it should be rotated again via
-// change-password.
-const DEFAULT_PASSWORD_VALIDITY_DAYS = 90
-
 // GENERATED_PASSWORD_LENGTH is the length of every auto-generated password
 // issued at account-creation time when no password is explicitly supplied.
 const GENERATED_PASSWORD_LENGTH = 12
@@ -381,14 +376,10 @@ func (c *ManageTenant) handleChangePassword(ctx context.Context, coreMod modules
 		return core.AsErr(ErrInvalidPassword, "password cannot be empty")
 	}
 
-	since := time.Now()
 	password, cerr := dmodelcore.New(core.GetSysUserId(), func(p *coremodel.UserPassword) core.Err {
 		p.User = user
 		p.Tenant = tenant
 		p.PasswordHash = common.HashWithSHA256(rawPassword)
-		p.Since = since
-		till := since.AddDate(0, 0, DEFAULT_PASSWORD_VALIDITY_DAYS)
-		p.Till = &till
 		return nil
 	})
 	if cerr != nil {
@@ -400,11 +391,23 @@ func (c *ManageTenant) handleChangePassword(ctx context.Context, coreMod modules
 	}
 	resp := coreMod.Execute(ctx, &modules.Request{Path: "/user_password", Method: http.MethodPost, Body: body})
 	if resp.Error != nil {
+		if ce, ok := resp.Error.(core.Err); ok {
+			return ce
+		}
 		return core.AsErr(core.ErrSystem, resp.Error)
 	}
-	fmt.Printf("✅ Password changed for %s; new password is valid from %s to %s.\n",
-		userId, since.Format(time.DateOnly), password.Till.Format(time.DateOnly))
-	fmt.Println("ℹ️  UserPassword rows are append-only in this schema, so the prior password's own Till could not be end-dated in place; treat the row above as the sole valid credential going forward.")
+	sinceStr := core.ToDate(time.Now().UTC()).Format(time.DateOnly)
+	tillStr := ""
+	if created, ok := resp.Payload.(*coremodel.UserPassword); ok && created != nil {
+		if !created.Since.IsZero() {
+			sinceStr = created.Since.Format(time.DateOnly)
+		}
+		if created.Till != nil {
+			tillStr = created.Till.Format(time.DateOnly)
+		}
+	}
+	fmt.Printf("✅ Password changed for %s; new password is valid from %s to %s (prior active passwords end-dated).\n",
+		userId, sinceStr, tillStr)
 	return nil
 }
 
@@ -469,6 +472,7 @@ func (c *ManageTenant) provisionUser(
 	if rawPassword == "" {
 		rawPassword = core.GenerateRandomString(GENERATED_PASSWORD_LENGTH)
 	}
+	validityDays := core.ResolvePasswordValidityDays(ctx)
 	password, cerr := dmodelcore.New(actor, func(p *coremodel.UserPassword) core.Err {
 		p.PasswordHash = common.HashWithSHA256(rawPassword)
 		p.Tenant = tenant
@@ -477,7 +481,7 @@ func (c *ManageTenant) provisionUser(
 		if now := core.ToDate(time.Now().UTC()); now.After(tillAnchor) {
 			tillAnchor = now
 		}
-		till := tillAnchor.AddDate(0, 0, DEFAULT_PASSWORD_VALIDITY_DAYS)
+		till := tillAnchor.AddDate(0, 0, validityDays)
 		p.Till = &till
 		return nil
 	})

@@ -32,7 +32,7 @@ do_build() {
     fi
 
     echo "========================================================"
-    echo "1/2. Building Server Image (valluvapp/thesvcs:latest)..."
+    echo "1/3. Building Server Image (valluvapp/thesvcs:latest)..."
     echo "========================================================"
     docker build \
         -t valluvapp/thesvcs:latest \
@@ -42,16 +42,27 @@ do_build() {
 
     echo ""
     echo "========================================================"
-    echo "2/2. Building UI Image (valluvapp/theui:latest)..."
+    echo "2/3. Building UI Image (valluvapp/theui:latest)..."
     echo "========================================================"
     docker build \
         -t valluvapp/theui:latest \
-        -f "${REPO_ROOT}/theui/Dockerfile" \
+        -f "${REPO_ROOT}/theui/theapp/Dockerfile" \
+        "${REPO_ROOT}/theui"
+
+    echo ""
+    echo "========================================================"
+    echo "3/3. Building Admin Console Image (valluvapp/theadmin:latest)..."
+    echo "========================================================"
+    docker build \
+        -t valluvapp/theadmin:latest \
+        -f "${REPO_ROOT}/theui/theadmin/Dockerfile" \
         "${REPO_ROOT}/theui"
 
     echo ""
     echo "All images built successfully."
 }
+
+COMPOSE_FILES=(-f "${SCRIPT_DIR}/sysdc.yml" -f "${SCRIPT_DIR}/oidcdc.yml")
 
 ensure_runtime() {
     RUNTIME_DIR="$(cd "${REPO_ROOT}/.." && pwd)/runtime"
@@ -69,12 +80,15 @@ ensure_runtime() {
 do_up() {
     ensure_network
     ensure_runtime
-    echo "Launching containers via sysdc.yml..."
-    docker compose -p ${PROJECT_NAME} -f "${SCRIPT_DIR}/sysdc.yml" up -d "$@"
+    echo "Launching containers via sysdc.yml + oidcdc.yml..."
+    docker compose -p ${PROJECT_NAME} "${COMPOSE_FILES[@]}" up -d "$@"
     echo ""
     echo "ValluvApp System running:"
     echo "  - UI Primary   : http://localhost:9180/ayush/theapp/"
     echo "  - UI Secondary : http://localhost:9181/ayush/theapp/"
+    echo "  - Kural SSO UI : http://localhost:9180/kural/theapp/"
+    echo "  - Admin Console: http://localhost:9380/ayush/theadmin/"
+    echo "  - Mock OIDC    : http://localhost:8085/default/.well-known/openid-configuration"
 }
 
 command="${1:-all}"
@@ -88,14 +102,14 @@ case "$command" in
         do_up "$@"
         ;;
     down)
-        docker compose -p ${PROJECT_NAME}  -f "${SCRIPT_DIR}/sysdc.yml" down "$@"
+        docker compose -p ${PROJECT_NAME} "${COMPOSE_FILES[@]}" down "$@"
         ;;
     scale)
         replicas="${1:-2}"
         ensure_network
         ensure_runtime
         echo "Scaling thesvcs to ${replicas} instances..."
-        docker compose -p ${PROJECT_NAME} -f "${SCRIPT_DIR}/sysdc.yml" up -d --scale thesvcs="${replicas}"
+        docker compose -p ${PROJECT_NAME} "${COMPOSE_FILES[@]}" up -d --scale thesvcs="${replicas}"
         ;;
     all)
         do_build

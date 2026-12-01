@@ -62,6 +62,39 @@ services:
       - anbbvanet
     restart: unless-stopped
 
+  # Isolated Tenant Admin Control Plane Server (core + read-only batch, local admin auth only)
+  theadminsvcs:
+    image: valluvapp/thesvcs:latest
+    command: ["startadmin", "-port", "9480"]
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+      - ../../runtime/logging.json:/app/core/logging.json:ro
+      - ../../runtime/system.env:/app/core/system.env:ro
+    expose:
+      - "9480"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9480/health || exit 1"]
+      interval: 60s
+      timeout: 2s
+      retries: 2
+      start_period: 5s
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+  # Standalone Tenant Admin Console UI (exposed on host port 9380, zero shared code with theui)
+  theadmin:
+    image: valluvapp/theadmin:latest
+    ports:
+      - "9380:80"
+    depends_on:
+      theadminsvcs:
+        condition: service_healthy
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
 networks:
   anbbvanet:
     name: anbbvanet

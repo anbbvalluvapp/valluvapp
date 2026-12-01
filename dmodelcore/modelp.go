@@ -388,6 +388,13 @@ func (s *Schema) parseFields(ctx context.Context, t reflect.Type, table *Table, 
 			continue
 		}
 
+		if field.Type == HASSEARCHPARAMS_TYPE {
+			if fieldsTag := field.Tag.Get(DISPLAY_FIELDS_TAG); fieldsTag != "" {
+				table.ParseSearchParams(fieldsTag)
+			}
+			continue
+		}
+
 		if field.Type == HASREADONLYVIRTUAL_TYPE {
 			if fieldsTag := field.Tag.Get(DISPLAY_FIELDS_TAG); fieldsTag != "" {
 				table.ParseReadOnlyVirtual(t, fieldsTag)
@@ -604,20 +611,20 @@ func (s *Schema) registerTypeLocked(ctx context.Context, t reflect.Type, discove
 		return nil
 	}
 	// Parse table for current type
-	table, discovered := s.parseSchemaLocked(ctx, t, s.Name, discovered)
+	registeredTable, discovered := s.parseSchemaLocked(ctx, t, s.Name, discovered)
 	if logger.IsEnabled(MODULE_NAME, logging.LevelVerbose) {
-		table.PrintRecursive(logger, " ", make(map[string]bool))
+		registeredTable.PrintRecursive(logger, " ", make(map[string]bool))
 	}
-	s.addTableMappings(packageQualifiedName, table)
-	table.Loaded = true
+	s.addTableMappings(packageQualifiedName, registeredTable)
+	registeredTable.Loaded = true
 	if logger.IsEnabled(MODULE_NAME, logging.LevelDebug) {
-		logger.Debug(MODULE_NAME, "type.registered", ctx, t, len(table.Columns), len(table.Relations), len(table.Uniques))
+		logger.Debug(MODULE_NAME, "type.registered", ctx, t, len(registeredTable.Columns), len(registeredTable.Relations), len(registeredTable.Uniques))
 	}
 	ctx = core.WithValue(ctx, entityKey, nil)
 
 	// Walk graph: recursively register all discovered target relation types
-	for key, table := range discovered {
-		discoveredType := table.Type
+	for key, discTable := range discovered {
+		discoveredType := discTable.Type
 		if logger.IsEnabled(MODULE_NAME, logging.LevelDebug) {
 			logger.Debug(MODULE_NAME, "type.discovered", ctx, key, discoveredType)
 		}
@@ -634,6 +641,56 @@ func (s *Schema) registerTypeLocked(ctx context.Context, t reflect.Type, discove
 			if err = thisSchema.registerTypeLocked(ctx, discoveredType, discovered); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func hasColumnFieldCaseInsensitive(tbl *Table, fieldName string) bool {
+	if tbl == nil || fieldName == "" {
+		return false
+	}
+	for _, col := range tbl.Columns {
+		if strings.EqualFold(col.FieldName, fieldName) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateSearchParams verifies at schema registration time that every entry declared in
+// HasSearchParams resolves to a real column on table or a 1-level relation's target table.
+func (s *Schema) validateSearchParams(table *Table) core.Err {
+	if table == nil || len(table.SearchParams) == 0 {
+		return nil
+	}
+	for _, param := range table.SearchParams {
+		if !strings.Contains(param, ".") {
+			if !hasColumnFieldCaseInsensitive(table, param) {
+				return core.AsErr(core.ErrInvalidValue, fmt.Sprintf("invalid HasSearchParams field %q on %s.%s: column not found", param, table.SchemaName, table.TypeName))
+			}
+			continue
+		}
+		parts := strings.SplitN(param, ".", 2)
+		relName, attrName := parts[0], parts[1]
+		rel, ok := table.FindRelation(relName)
+		if !ok || rel == nil {
+			return core.AsErr(core.ErrInvalidValue, fmt.Sprintf("invalid HasSearchParams relation %q in %q on %s.%s: relation not found", relName, param, table.SchemaName, table.TypeName))
+		}
+		var targetTable *Table
+		if strings.EqualFold(rel.TargetSchema, s.Name) || rel.TargetSchema == "" {
+			targetTable, _ = s.GetTableForName(rel.TargetTypeName)
+		} else {
+			mName, _ := GetModelAndSchemaNames(rel.TargetSchema)
+			if targetSchema, found, err := core.GetItemForName[Schema](asDataModelName(mName)); found && err == nil && targetSchema != nil {
+				targetTable, _ = targetSchema.GetTableForName(rel.TargetTypeName)
+			}
+		}
+		if targetTable == nil {
+			return core.AsErr(core.ErrInvalidValue, fmt.Sprintf("invalid HasSearchParams target table %q for %q on %s.%s: target schema not resolved", rel.TargetTypeName, param, table.SchemaName, table.TypeName))
+		}
+		if !hasColumnFieldCaseInsensitive(targetTable, attrName) {
+			return core.AsErr(core.ErrInvalidValue, fmt.Sprintf("invalid HasSearchParams attribute %q in %q on %s.%s: column not found on %s.%s", attrName, param, table.SchemaName, table.TypeName, targetTable.SchemaName, targetTable.TypeName))
 		}
 	}
 	return nil

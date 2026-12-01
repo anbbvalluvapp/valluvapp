@@ -13,9 +13,9 @@ import (
 	"valluvapp/persistence"
 )
 
-func (c *TranslateToDBCommand) processOLAPModule(ctx context.Context, moduleName string, destDialect persistence.Dialect) (*persistence.GenerateOLAPDDLResult, core.Err) {
+func (c *TranslateToDBCommand) processOLAPModule(ctx context.Context, moduleName string, destDialect persistence.Dialect, useDelta bool, prevSnap, currSnap *persistence.PhysicalSnapshot) (*persistence.GenerateOLAPDDLResult, []string, core.Err) {
 	if !persistence.IsOLAPEligibleSchema(moduleName) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	logger.Info(MODULE_NAME, "genddl.processing.module", ctx, moduleName)
 	modelName, _ := dmodelcore.GetModelAndSchemaNames(moduleName)
@@ -23,13 +23,30 @@ func (c *TranslateToDBCommand) processOLAPModule(ctx context.Context, moduleName
 	if !found {
 		logger.Warning(MODULE_NAME, "genddl.module.nomodel", ctx, moduleName, modelName)
 		fmt.Printf("⚠️  Warning: OLAP module [%s] does not have any physical model (%s) to generate DDL for; skipping.\n", moduleName, modelName)
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	engine := persistence.NewRepositoryEngine(c.dialect)
-	return engine.GenerateOLAPDDLForTarget(ctx, r, destDialect, c.drop)
+	if currSnap != nil {
+		if olapSnap, serr := engine.BuildOLAPSchemaSnapshot(ctx, r, destDialect); serr == nil && len(olapSnap) > 0 {
+			sSnap := currSnap.Schemas[r.Name]
+			if sSnap.ModelName == "" {
+				sSnap.ModelName = r.ModelName
+			}
+			if sSnap.Tables == nil {
+				sSnap.Tables = make(map[string]persistence.TableSnapshot)
+			}
+			sSnap.OLAP = olapSnap
+			currSnap.Schemas[r.Name] = sSnap
+		}
+	}
+	if useDelta {
+		return engine.GenerateOLAPDeltaDDLForTarget(ctx, r, destDialect, prevSnap)
+	}
+	res, cerr := engine.GenerateOLAPDDLForTarget(ctx, r, destDialect, c.drop)
+	return res, nil, cerr
 }
 
 func (c *TranslateToDBCommand) formatOLAPScript(dialectName, moduleName, targetLabel string, drops, creates []string) []byte {
@@ -64,18 +81,26 @@ func (c *TranslateToDBCommand) writeOLAPFile(outBase, suffix, fileName string, c
 	return outfile, nil
 }
 
-func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.TenantConfig, outBase string, moduleNames []string, suffix string) core.Err {
+func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.TenantConfig, outBase string, moduleNames []string, suffix string, useDelta bool, prevSnap, currSnap *persistence.PhysicalSnapshot) (int, core.Err) {
 	oltpDBCS := config.GetOLTPConnectString()
 	olapDBCS := config.GetOLAPConnectString()
 	isSeparate := config.HasSeparateOLAPDatabase()
 
 	olapDialectName, cerr := core.InferDialectFromDBCS(olapDBCS)
 	if cerr != nil {
-		return cerr
+		return 0, cerr
 	}
 	olapDialect, dErr := persistence.NewDialectForName(olapDialectName)
 	if dErr != nil {
-		return dErr
+		return 0, dErr
+	}
+	if currSnap != nil {
+		currSnap.OLAPDialect = strings.ToLower(olapDialectName)
+	}
+
+	prefix := ""
+	if useDelta {
+		prefix = "delta_"
 	}
 
 	srcFiles := make([]string, 0, len(moduleNames))
@@ -86,9 +111,12 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 		if !persistence.IsOLAPEligibleSchema(moduleName) {
 			continue
 		}
-		result, cerr := c.processOLAPModule(ctx, moduleName, olapDialect)
+		result, warnings, cerr := c.processOLAPModule(ctx, moduleName, olapDialect, useDelta, prevSnap, currSnap)
+		for _, w := range warnings {
+			fmt.Printf("⚠️  %s\n", w)
+		}
 		if cerr != nil {
-			return cerr
+			return 0, cerr
 		}
 		if result == nil || seenSchemas[result.OLAPSchemaName] {
 			continue
@@ -96,38 +124,46 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 		seenSchemas[result.OLAPSchemaName] = true
 
 		if !isSeparate {
+			if len(result.DropStatements) == 0 && len(result.CreateStatements) == 0 {
+				continue
+			}
 			payload := c.formatOLAPScript(c.dialect.Name(), moduleName, "Unified (Spool, Triggers & _o_)", result.DropStatements, result.CreateStatements)
-			fName := fmt.Sprintf("olap_%s_%s.sql", moduleName, c.database)
+			fName := fmt.Sprintf("%solap_%s_%s.sql", prefix, moduleName, c.database)
 			ddlFile, cerr := c.writeOLAPFile(outBase, suffix, fName, payload)
 			if cerr != nil {
-				return cerr
+				return 0, cerr
 			}
 			fmt.Printf("✅ OLAP Unified (Spool, Triggers & %s) DDL created for [%s] -> %s\n", result.OLAPSchemaName, moduleName, ddlFile)
 			srcFiles = append(srcFiles, ddlFile)
 			continue
 		}
 
-		srcPayload := c.formatOLAPScript(c.dialect.Name(), moduleName, "OLTP Spool (olap.*) & E+T Triggers", result.SourceDropStatements, result.SourceCreateStatements)
-		srcName := fmt.Sprintf("oltp_spool_%s_%s.sql", moduleName, c.database)
-		srcFile, cerr := c.writeOLAPFile(outBase, suffix, srcName, srcPayload)
-		if cerr != nil {
-			return cerr
+		if len(result.SourceDropStatements) > 0 || len(result.SourceCreateStatements) > 0 {
+			srcPayload := c.formatOLAPScript(c.dialect.Name(), moduleName, "OLTP Spool (olap.*) & E+T Triggers", result.SourceDropStatements, result.SourceCreateStatements)
+			srcName := fmt.Sprintf("%soltp_spool_%s_%s.sql", prefix, moduleName, c.database)
+			srcFile, cerr := c.writeOLAPFile(outBase, suffix, srcName, srcPayload)
+			if cerr != nil {
+				return 0, cerr
+			}
+			fmt.Printf("✅ OLTP Spool & E+T Triggers DDL created for [%s] -> %s\n", moduleName, srcFile)
+			srcFiles = append(srcFiles, srcFile)
 		}
-		fmt.Printf("✅ OLTP Spool & E+T Triggers DDL created for [%s] -> %s\n", moduleName, srcFile)
-		srcFiles = append(srcFiles, srcFile)
 
-		dstPayload := c.formatOLAPScript(olapDialect.Name(), moduleName, "OLAP Target (<schema>_o_)", result.DestDropStatements, result.DestCreateStatements)
-		dstName := fmt.Sprintf("olap_%s_%s.sql", moduleName, olapDialectName)
-		dstFile, cerr := c.writeOLAPFile(outBase, suffix, dstName, dstPayload)
-		if cerr != nil {
-			return cerr
+		if len(result.DestDropStatements) > 0 || len(result.DestCreateStatements) > 0 {
+			dstPayload := c.formatOLAPScript(olapDialect.Name(), moduleName, "OLAP Target (<schema>_o_)", result.DestDropStatements, result.DestCreateStatements)
+			dstName := fmt.Sprintf("%solap_%s_%s.sql", prefix, moduleName, olapDialectName)
+			dstFile, cerr := c.writeOLAPFile(outBase, suffix, dstName, dstPayload)
+			if cerr != nil {
+				return 0, cerr
+			}
+			fmt.Printf("✅ OLAP Target (%s) DDL created for [%s] -> %s\n", result.OLAPSchemaName, moduleName, dstFile)
+			dstFiles = append(dstFiles, dstFile)
 		}
-		fmt.Printf("✅ OLAP Target (%s) DDL created for [%s] -> %s\n", result.OLAPSchemaName, moduleName, dstFile)
-		dstFiles = append(dstFiles, dstFile)
 	}
 
+	totalEmitted := len(srcFiles) + len(dstFiles)
 	if !c.execute {
-		return nil
+		return totalEmitted, nil
 	}
 
 	if len(srcFiles) > 0 {
@@ -142,7 +178,7 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 
 		oltpCtx, cerr := persistence.CreateDatabaseContext()
 		if cerr != nil {
-			return cerr
+			return totalEmitted, cerr
 		}
 		for i, f := range srcFiles {
 			_, cerr = c.executeDDL(oltpCtx.DB, f)
@@ -152,7 +188,7 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 				fmt.Printf("OLAP Unified DDL File #%02d [SHARED:%s] %s executed. error? %v\n", i+1, c.database, f, cerr)
 			}
 			if cerr != nil {
-				return cerr
+				return totalEmitted, cerr
 			}
 		}
 	}
@@ -164,16 +200,16 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 
 		olapCtx, cerr := persistence.CreateOLAPDatabaseContext()
 		if cerr != nil {
-			return cerr
+			return totalEmitted, cerr
 		}
 		for i, f := range dstFiles {
 			_, cerr = c.executeDDL(olapCtx.DB, f)
 			fmt.Printf("OLAP Target DDL File #%02d [OLAP:%s] %s executed. error? %v\n", i+1, olapDialectName, f, cerr)
 			if cerr != nil {
-				return cerr
+				return totalEmitted, cerr
 			}
 		}
 	}
 
-	return nil
+	return totalEmitted, nil
 }

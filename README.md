@@ -11,10 +11,10 @@ The platform is built on the principle that **the data model should be the singl
 ### Key Architectural Force Multipliers
 - **Automated API Pipeline**: Domain models automatically drive RESTful endpoints via a clean 3-verb protocol (`GET`, `POST`, `DELETE`) with universal graph mutations and selector binding.
 - **Dual-Tier Service Routing & SLA Governance (`/s/` vs `/lr/s/`)**: Strict operational segregation between transactional data CRUD (`/api/:mnemonic/s/:module/*path`, strictly bounded by 60s timeout with zero exceptions) and long-running computational/orchestration operations (`/api/:mnemonic/lr/s/:module/*path`, dynamically bounded between 60s and 300s via tenant configuration). Modules declaratively configure their path contracts (`modules.PathConfig`), enabling the client API resolver (`apiService`) to automatically dispatch requests to the appropriate timeout tier.
-- **Metadata-Aware Persistence Engine**: Universal row-level multi-tenancy, soft deletes, dirty-check diffing, dialect abstraction (PostgreSQL/MySQL/MariaDB), optimistic concurrency control, UTC date normalization, and relational batch hydration.
-- **Domain Entity Framework**: Uniform `uint64` PK identity, standardized entity capabilities (Creatable, Updatable, Deletable, Versioned, `Polymorphic` via `rel:"linked_to"`), composite business schema uniqueness via `HasUnique` (automatically tenant-scoped in the physical datamodel in the RDBMS), deterministic record presentation via `HasDisplaySpec`, and bridge grid projections via `HasReadOnlyVirtual`.
+- **Metadata-Aware Persistence & Non-Destructive Delta DDL Engine**: Universal row-level multi-tenancy, soft deletes, dirty-check diffing, dialect abstraction (PostgreSQL/MySQL/MariaDB), optimistic concurrency control, UTC date normalization, relational batch hydration, and default expand-only incremental schema migrations (`translatetodb`) across OLTP live, audit, OLAP spool/target, and triggers.
+- **Domain Entity Framework**: Uniform `uint64` PK identity, standardized entity capabilities (Creatable, Updatable, Deletable, Versioned, `Polymorphic` via `rel:"linked_to"`), composite business schema uniqueness via `HasUnique` (automatically tenant-scoped in the physical datamodel in the RDBMS), deterministic record presentation via `HasDisplaySpec`, bridge grid projections via `HasReadOnlyVirtual`, and declarative form search metadata via `HasSearchParams`.
 - **Pluggable Tenant Hook Architecture (`shared`)**: Zero-coupling tenant customization via out-of-process tenant hook executables (`<VAPP_TENANT_DIR>/<mnemonic>/<mnemonic>.<os>.<arch>`) communicating over high-throughput Unix domain sockets (with loopback TCP and stdio fallbacks), delegated logging, pipeline interceptors (`BeforeParse`, `AfterParse`, `BeforeExecute`, `AfterExecute`), and entity lifecycle hooks (`BeforeCreate`, `AfterCreate`, `BeforeUpdate`, `AfterUpdate`, `BeforeDelete`, `AfterDelete`).
-- **Adaptive Model-Driven React UI**: Zero-clutter React 18 SPA (`theui`) dynamically generating workspaces, forms, and projection grids directly from runtime schema metadata (`_system`, `_linked_to`, `HasDisplaySpec`, field constraints `min`/`max`) with universal in-place `ServiceRequest` ticketing and binary `Attachment` workflows.
+- **Adaptive Model-Driven React UI**: Zero-clutter React 18 SPA (`theui`) dynamically generating workspaces, forms, projection grids, and collapsible Quick Search (`HasSearchParams`) directly from runtime schema metadata (`_system`, `_linked_to`, `HasDisplaySpec`, field constraints `min`/`max`) with universal in-place `ServiceRequest` ticketing and binary `Attachment` workflows.
 - **Dual-Mode ReAct Transactional & Analytical Agents**: Autonomous Jeeboombaa AI engine supporting both transactional OLTP ReAct orchestration (`DataAgent` at `/agent/da/*`) and dialect-native OLAP analytical SQL + visualization (`AnalyticAgent` at `/agent/aa/*`), with hierarchical conceptual geography (`core.ScopeGroup`) and spatiotemporal role tenure (`core.UserRoleAssignment`) enforcement, centralized remote NDJSON task-bullet streaming or local Ollama inference, JIT tool discovery, and persistent conversation memory (`Conversation` $\rightarrow$ `PromptAndResponse` $\rightarrow$ `ToolExecutionDetail`).
 - **Sliding-Window Security**: Multi-tenant authentication via secure `HttpOnly` JWT cookies with server-authoritative sliding renewals (`X-Session-TTL`) and active-session-gated client lifecycle.
 
@@ -51,20 +51,24 @@ AnBB valluvapp is organized into **three repositories** under [https://github.co
 - `core/`: Low-level infrastructural types, entity interfaces, and tenant context.
 - `common/`: Shared cryptographic, utility, and authorization functions.
 - `logging/`: Structured asynchronous logging with fine-grained per-module levels.
-- `runner/`: Administrative CLI runner for commands (`startsvcs`, `managetenant`, `translatetodb`, `runbatch`, `loadolap`).
-- `zexec/`: Local development environment templates, container compose manifests, and SQL init scripts.
+- `runner/`: Administrative CLI runner for commands (`startsvcs`, `startadmin`, `managetenant`, `translatetodb`, `runbatch`, `loadolap`).
+- `zexec/`: Local development environment templates, container compose manifests (`sysdc.yml`, `oidcdc.yml`, `dbdc.yml`), and SQL init scripts.
 - `setup.sh`: Clones sibling `shared` and `example` repositories into `<folder>/`.
 
 ### Frontend (`valluvapp/theui/`)
-- `theui/`: Adaptive React 18 SPA built with Vite (multi-tab workspace, metadata-driven forms, projection grids, Jeeboombaa transactional and analytic chat).
+- `theui/theapp/`: Adaptive React 18 business SPA built with Vite into `theui/dist-app/` (multi-tab workspace, metadata-driven forms, Quick Search, projection grids, Jeeboombaa transactional and analytic chat, 5-locale i18n).
+- `theui/theadmin/`: Isolated React 18 tenant admin console built with Vite into `theui/dist-admin/` with zero shared React code and full 5-locale i18n (users, roles, scope groups, role assignments, user groups, reference data, categories, and read-only batch runs).
 
 ---
 
-## 🔐 Security & Sliding Sessions
-- **Tenant-Scoped HttpOnly JWT Authentication**: Client sessions use an `HttpOnly` cookie (`auth_token`) pinned to `HS256` and scoped to `Path=/api/<mnemonic>`, protecting tokens from XSS theft while allowing multiple tenants to be accessed concurrently in separate browser tabs without overwriting each other's cookies. The server emits exactly one tenant-scoped cookie on authentication; any legacy root-scoped cookie clearance occurs cleanly at the UI bootstrap entry point (`serveIndex` and `theui/index.html`).
+## 🔐 Security, SSO & Sliding Sessions
+- **Control-Plane vs. Business-Plane Isolation**: Tenant administrators (`userId == mnemonic`) authenticate exclusively via local password on the dedicated admin console (`/:mnemonic/theadmin/`, served by `theadmin` on `:9380` → `startadmin` / `theadminsvcs` on `:9480`) and are rejected (`403`) on `theapp` and OIDC flows. The admin server issues an isolated `admin_token` cookie (`Path=/api/:mnemonic/admin`, JWT `realm: "admin"`) and serves `core` entities plus read-only `batch` runs, while the business server (`startsvcs`, `auth_token`, JWT `realm: "app"`) blocks direct mutations on admin-only core entities (`u`, `r`, `ura`, `sg`, `ug`, `up`) and restricts `User` `/library` `where`/`sort` fields to safe attributes.
+- **Tenant-Scoped HttpOnly JWT Authentication**: Client sessions use an `HttpOnly` cookie (`auth_token` or `admin_token`) pinned to `HS256` and scoped to `Path=/api/<mnemonic>` (or `/api/<mnemonic>/admin`), protecting tokens from XSS theft while allowing concurrent multi-tenant browser sessions. `POST /api/:mnemonic/auth/logout` and `POST /api/:mnemonic/admin/logout` clear cookies server-side without in-memory session state.
+- **Per-Tenant OIDC + PKCE SSO (`local` | `oidc`)**: Business users default to `local` password auth or opt into pure OIDC + PKCE (`auth_mode: "oidc"` with `oidc` settings in `TenantConfig`; no hybrid mode). Verified IdP tokens resolve active `coremodel.User` records via `modules.ResolveSSOUser` (retaining full RBAC, `UserRoleAssignment`, and OLAP entitlements) and mint the tenant-scoped `auth_token` cookie. A lightweight mock OIDC IdP (`zexec/oidcdc.yml`, launched by `zexec/sysdc.sh`) and sample tenant (`../example/kural/kural.json`) are included for local SSO testing.
+- **Password Expiry & Rotation**: Local passwords enforce a tenant-configurable `password_validity_days` window (default and hard cap: `90` days), hash-based non-reuse, and automatic end-dating of prior active passwords so at most one active password exists per user. Expired credentials trigger an in-place change-password flow on login (`403 PASSWORD_EXPIRED`), and voluntary password changes via the header icon revoke the session cookie and lock all open UI windows (`BroadcastChannel`) until re-authenticated with the new password.
 - **Sliding Window via `X-Session-TTL`**: Default session TTL is 15 minutes (`900s`). When authenticated requests occur with `< 5 minutes` remaining, `thesvcs` reissues a fresh cookie and sends `X-Session-TTL: 900`. Otherwise, it emits the exact remaining seconds.
-- **Dynamic UI Sync**: A global `fetch` interceptor inspects `X-Session-TTL` on every API response, dynamically updating the session countdown in the user profile popover and user badge progress bar.
-- **In-Place Re-Authentication**: When a session expires or returns 401, an in-place modal prompts for credential renewal without losing active form edits or tab context.
+- **Dynamic UI Sync**: A global `fetch` interceptor inspects `X-Session-TTL` on every API response, dynamically updating the session countdown across both the main workspace and analytics windows.
+- **In-Place Re-Authentication**: When a session expires or returns 401, an in-place modal prompts for credential renewal (or SSO continuation for OIDC tenants) without losing active form edits or tab context.
 
 ---
 
@@ -306,15 +310,20 @@ Inspects registered domain models, generates dialect-tailored SQL DDL scripts (`
 - **Description**: `Translate domain models into SQL DDL scripts and optionally execute on OLTP/OLAP databases`
 - **Mandatory Options**: None.
 - **Optional Options**:
-  - `[-outpath]`: Output root folder for generated timestamped SQL scripts. (Default: `"./ddls"`)
+  - `[-outpath]`: Output root folder for generated timestamped SQL scripts and `translatedtodb_snapshot.json` snapshots. (Default: `"./ddls"`)
   - `[-outsuffix]`: Suffix pattern for the output `.sql` directory and files; must be an OS-valid Go `time.Format` string. (Default: `"20060102-150405"`)
-  - `[-drop]`: Include schema drop statements (`DROP TABLE ...`, `DROP SCHEMA ...`) in generation and execution. (Default: `false`)
+  - `[-delta]`: Explicitly assert non-destructive incremental delta DDL mode (`delta-*.sql`). Incremental delta mode is already the **default** when `-full` and `-drop` are omitted, assembling cumulative state from `<outpath>/<mnemonic>/*/translatedtodb_snapshot.json` (prompts to switch to `-full` on a TTY when no prior snapshot exists; cannot be combined with `-full` or `-drop`). (Default: `false`)
+  - `[-full]`: Generate full DDL from scratch instead of incremental delta. (Default: `false`)
+  - `[-drop]`: Include schema drop statements (`DROP TABLE ...`, `DROP SCHEMA ...`) in generation and execution (implies `-full`). (Default: `false`)
   - `[-olap]`: Also generate OLAP spool tables (`olap.<schema>_<table>`), OLTP E+T triggers, and `<schema>_o_` analytical tables (`olap_<module>_<dialect>.sql` on shared DB, or split `oltp_spool_<module>_<oltp_dialect>.sql` + `olap_<module>_<olap_dialect>.sql` when `VAPP_OLAP_DBCS` is distinct from `VAPP_OLTP_DBCS`). (Default: `false`)
   - `[-execute]`: Automatically connect to the configured database(s) and execute the generated DDL statements. (Default: `false`)
 - **Examples**:
   ```bash
-  # Generate DDL files without executing:
-  ./vapp.sh systemmy run translatetodb
+  # Generate full DDL from scratch and execute (OLTP + OLAP):
+  ./vapp.sh systemmy run translatetodb -full -olap -execute
+
+  # Preview non-destructive incremental delta DDL (default mode):
+  ./vapp.sh systemmy run translatetodb -olap
 
   # Generate and immediately apply DDL with schema drops:
   ./vapp.sh systemmy run translatetodb -drop -execute

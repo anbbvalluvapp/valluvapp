@@ -16,32 +16,53 @@ func GetJWTKey(cfg core.TenantConfig) []byte {
 }
 
 type Claims struct {
-	Mnemonic  string `json:"mnemonic"`
-	UserId    string `json:"userId"`
-	UserName  string `json:"userName"`
-	SessionId string `json:"sid,omitempty"`
+	Mnemonic     string `json:"mnemonic"`
+	UserId       string `json:"userId"`
+	UserName     string `json:"userName"`
+	SessionId    string `json:"sid,omitempty"`
+	AuthProvider string `json:"authProvider,omitempty"`
+	Realm        string `json:"realm,omitempty"`
 	jwt.RegisteredClaims
 }
 
 func GenerateToken(ctx context.Context, userId, userName string, duration time.Duration, sessionID ...string) (val string, cerr core.Err) {
+	sid := ""
+	if len(sessionID) > 0 {
+		sid = sessionID[0]
+	}
+	return GenerateTokenWithRealm(ctx, userId, userName, duration, sid, core.AUTH_MODE_LOCAL, core.REALM_APP)
+}
+
+func GenerateTokenWithProvider(ctx context.Context, userId, userName string, duration time.Duration, sessionID, authProvider string) (val string, cerr core.Err) {
+	return GenerateTokenWithRealm(ctx, userId, userName, duration, sessionID, authProvider, core.REALM_APP)
+}
+
+func GenerateTokenWithRealm(ctx context.Context, userId, userName string, duration time.Duration, sessionID, authProvider, realm string) (val string, cerr core.Err) {
 	expirationTime := time.Now().Add(duration)
 	mnemonic, mok := core.GetTenantMnemonic(ctx)
 	cfg, cok := core.GetTenantConfig(ctx)
 	if !mok || !cok {
 		return val, core.AsErr(ErrAuthentication, "mnemonic or config")
 	}
-	sid := ""
-	if len(sessionID) > 0 {
-		sid = strings.TrimSpace(sessionID[0])
-	}
+	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		sid = fmt.Sprintf("%s_%d", strings.TrimSpace(userId), time.Now().UTC().UnixNano())
 	}
+	provider := strings.TrimSpace(authProvider)
+	if provider == "" {
+		provider = core.AUTH_MODE_LOCAL
+	}
+	r := strings.TrimSpace(realm)
+	if r == "" {
+		r = core.REALM_APP
+	}
 	claims := &Claims{
-		Mnemonic:  mnemonic,
-		UserId:    userId,
-		UserName:  userName,
-		SessionId: sid,
+		Mnemonic:     mnemonic,
+		UserId:       userId,
+		UserName:     userName,
+		SessionId:    sid,
+		AuthProvider: provider,
+		Realm:        r,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
 		},

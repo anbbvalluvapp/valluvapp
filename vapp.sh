@@ -113,7 +113,7 @@ if [ "$1" = "build" ]; then
         echo "Staging UI assets into theuserapp/dist/theapp..."
         rm -rf "${SCRIPT_DIR}/theuserapp/dist"
         mkdir -p "${SCRIPT_DIR}/theuserapp/dist/theapp"
-        cp -r "${SCRIPT_DIR}/theui/dist/"* "${SCRIPT_DIR}/theuserapp/dist/theapp/"
+        cp -r "${SCRIPT_DIR}/theui/dist-app/"* "${SCRIPT_DIR}/theuserapp/dist/theapp/"
         echo "Building lightweight local desktop executables (Linux & Darwin, amd64 & arm64, pure client, zero server bloat)..."
         ensure_runtime_dir
         mkdir -p "${DEPLOY_DIR}"

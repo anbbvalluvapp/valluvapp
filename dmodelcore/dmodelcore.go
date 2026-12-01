@@ -41,6 +41,10 @@ type HasDisplaySpec = shared.HasDisplaySpec
 
 var HASDISPLAYSPEC_TYPE = shared.HASDISPLAYSPEC_TYPE
 
+type HasSearchParams = shared.HasSearchParams
+
+var HASSEARCHPARAMS_TYPE = shared.HASSEARCHPARAMS_TYPE
+
 type HasReadOnlyVirtual = shared.HasReadOnlyVirtual
 
 var HASREADONLYVIRTUAL_TYPE = shared.HASREADONLYVIRTUAL_TYPE
@@ -54,6 +58,7 @@ type HasOLAPSpec = shared.HasOLAPSpec
 var HASOLAPSPEC_TYPE = shared.HASOLAPSPEC_TYPE
 
 const MAX_READ_ONLY_VIRTUAL_FIELDS = shared.MAX_READ_ONLY_VIRTUAL_FIELDS
+const MAX_SEARCH_PARAMS = shared.MAX_SEARCH_PARAMS
 
 type HasEffective = shared.HasEffective
 type Effective = shared.Effective
@@ -367,21 +372,29 @@ func EnsureModelSchemasRegistered() {
 	schemaSyncMu.Lock()
 	defer schemaSyncMu.Unlock()
 
+	registerOne := func(reg shared.ModelRegistration) {
+		s, cerr := RegisterDataModel(reg.ModelName)
+		if cerr != nil {
+			panic(fmt.Sprintf("model registration failed for %s: %v", reg.ModelName, cerr))
+		}
+		if s != nil {
+			if err := s.RegisterTypes(core.GetSysContext(), reg.RootTypes...); err != nil {
+				panic(fmt.Sprintf("schema type registration failed for %s: %v", reg.ModelName, err))
+			}
+		}
+	}
+
 	// Always register coremodel first if present so ManyToMany template is available.
 	if coreReg, ok := regs["coremodel"]; ok && !syncedModels["coremodel"] {
 		syncedModels["coremodel"] = true
-		if s, err := RegisterDataModel(coreReg.ModelName); err == nil && s != nil {
-			_ = s.RegisterTypes(core.GetSysContext(), coreReg.RootTypes...)
-		}
+		registerOne(coreReg)
 	}
 	for name, reg := range regs {
 		if syncedModels[name] {
 			continue
 		}
 		syncedModels[name] = true
-		if s, err := RegisterDataModel(reg.ModelName); err == nil && s != nil {
-			_ = s.RegisterTypes(core.GetSysContext(), reg.RootTypes...)
-		}
+		registerOne(reg)
 	}
 }
 

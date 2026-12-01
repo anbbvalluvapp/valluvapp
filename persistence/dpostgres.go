@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"sync"
 	"valluvapp/core"
 	"valluvapp/dmodelcore"
 )
@@ -265,13 +264,12 @@ func (d *PostgresDialect) ExecutePlan(ctx context.Context, db *sql.DB, plan *Exe
 	return tx.Commit()
 }
 
-var auditFnOnceMap = make(map[string]*sync.Once)
-
-// Postgres copies the whole OLD record into the audit table via SELECT (OLD).*
-// For DELETE operations, PL/pgSQL must return OLD so Postgres doesn't abort the deletion.
+// Postgres copies explicit column projections of OLD into the audit table, keeping
+// audit tables immune to column ordinal drift from incremental ADD COLUMN and safe
+// when historical columns are retained on <schema>_a_.*.
 const AUDIT_FN_DDL = `CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
 BEGIN
-	EXECUTE format('INSERT INTO %%s SELECT ($1).*', TG_ARGV[0]) USING OLD;
+	EXECUTE format('INSERT INTO %%s (%%s) SELECT %%s', TG_ARGV[0], TG_ARGV[1], TG_ARGV[2]) USING OLD;
 	IF (TG_OP = 'DELETE') THEN
 		RETURN OLD;
 	END IF;
@@ -282,7 +280,7 @@ $$ LANGUAGE plpgsql%s`
 const TRIGGER_DDL = `CREATE OR REPLACE TRIGGER %s
 BEFORE UPDATE OR DELETE ON %s.%s
 FOR EACH ROW
-EXECUTE FUNCTION %s('%s.%s')%s`
+EXECUTE FUNCTION %s('%s.%s', '%s', '%s')%s`
 
 func (d *PostgresDialect) BuildAuditTrigger(schemaName string, tableName string, cols []string) []string {
 	funcName := fmt.Sprintf("%s.%s", d.QuoteIdentifier(schemaName), d.QuoteIdentifier(schemaName+"_afn"))
@@ -292,25 +290,23 @@ func (d *PostgresDialect) BuildAuditTrigger(schemaName string, tableName string,
 	quotedTable := d.QuoteIdentifier(tableName)
 	quotedAuditSchema := d.QuoteIdentifier(schemaName + "_a_")
 
-	fnSql := ""
-	if auditFnDoOnce, found := auditFnOnceMap[schemaName]; !found {
-		auditFnDoOnce = &sync.Once{}
-		auditFnOnceMap[schemaName] = auditFnDoOnce
-		auditFnDoOnce.Do(func() {
-			fnSql = fmt.Sprintf(AUDIT_FN_DDL,
-				funcName,
-				STATEMENT_TERMINATOR)
-		})
+	colList := make([]string, 0, len(cols))
+	oldList := make([]string, 0, len(cols))
+	for _, c := range cols {
+		q := d.QuoteIdentifier(c)
+		colList = append(colList, q)
+		oldList = append(oldList, "($1)."+q)
 	}
 
+	fnSql := fmt.Sprintf(AUDIT_FN_DDL, funcName, STATEMENT_TERMINATOR)
 	trgSql := fmt.Sprintf(TRIGGER_DDL,
-		triggerName, quotedSchema, quotedTable, funcName, quotedAuditSchema, quotedTable,
+		triggerName, quotedSchema, quotedTable, funcName,
+		quotedAuditSchema, quotedTable,
+		escapeSQLString(strings.Join(colList, ", ")),
+		escapeSQLString(strings.Join(oldList, ", ")),
 		STATEMENT_TERMINATOR)
 
-	if fnSql != "" {
-		return []string{fnSql, trgSql}
-	}
-	return []string{trgSql}
+	return []string{fnSql, trgSql}
 }
 
 func (d *PostgresDialect) GetInitCommands(ctx context.Context) []string {
@@ -399,4 +395,16 @@ func (d *PostgresDialect) BuildCreateIndex(table string, indexName string, cols 
 		strings.Join(qCols, ", "),
 		STATEMENT_TERMINATOR,
 	)
+}
+
+func (d *PostgresDialect) BuildAddColumn(table string, col dmodelcore.Column, isFK bool) string {
+	sqlType := d.SQLType(col, false, isFK)
+	stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s", d.QuoteIdentifier(table), d.QuoteIdentifier(col.ColumnName), sqlType)
+	if !col.Nullable {
+		stmt += " NOT NULL"
+	}
+	if strings.TrimSpace(col.Default) != "" {
+		stmt += " DEFAULT " + strings.TrimSpace(col.Default)
+	}
+	return stmt + STATEMENT_TERMINATOR
 }

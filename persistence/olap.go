@@ -1781,13 +1781,17 @@ func (e *RepositoryEngine) buildOLAPIndexSpecs(spec *olapTableSpec) []olapIndexS
 }
 
 func (e *RepositoryEngine) buildOLAPTriggerDrops(spec *olapTableSpec) []string {
-	qSchema := e.dialect.QuoteIdentifier(spec.SchemaName)
-	qTable := e.dialect.QuoteIdentifier(spec.TableName)
+	return e.buildOLAPTriggerDropsForNames(spec.SchemaName, spec.TableName)
+}
+
+func (e *RepositoryEngine) buildOLAPTriggerDropsForNames(schemaName, tableName string) []string {
+	qSchema := e.dialect.QuoteIdentifier(schemaName)
+	qTable := e.dialect.QuoteIdentifier(tableName)
 
 	if e.dialect.Name() == "postgres" {
-		aiuTrg := e.dialect.QuoteIdentifier(clampSQLIdent(fmt.Sprintf("%s_%s_aiu_otrg", spec.SchemaName, spec.TableName), maxSQLIdentLen))
-		bdTrg := e.dialect.QuoteIdentifier(clampSQLIdent(fmt.Sprintf("%s_%s_bd_otrg", spec.SchemaName, spec.TableName), maxSQLIdentLen))
-		fnName := fmt.Sprintf("%s.%s", qSchema, e.dialect.QuoteIdentifier(clampSQLIdent(spec.TableName+"_ofn", maxSQLIdentLen)))
+		aiuTrg := e.dialect.QuoteIdentifier(clampSQLIdent(fmt.Sprintf("%s_%s_aiu_otrg", schemaName, tableName), maxSQLIdentLen))
+		bdTrg := e.dialect.QuoteIdentifier(clampSQLIdent(fmt.Sprintf("%s_%s_bd_otrg", schemaName, tableName), maxSQLIdentLen))
+		fnName := fmt.Sprintf("%s.%s", qSchema, e.dialect.QuoteIdentifier(clampSQLIdent(tableName+"_ofn", maxSQLIdentLen)))
 		return []string{
 			fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s.%s%s", aiuTrg, qSchema, qTable, STATEMENT_TERMINATOR),
 			fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s.%s%s", bdTrg, qSchema, qTable, STATEMENT_TERMINATOR),
@@ -1796,9 +1800,9 @@ func (e *RepositoryEngine) buildOLAPTriggerDrops(spec *olapTableSpec) []string {
 	}
 
 	// Non-Postgres dialects share the MySQL/MariaDB trigger syntax (MariaDBDialect embeds MySQLDialect).
-	aiTrg := e.dialect.QuoteIdentifier(clampSQLIdent(spec.TableName+"_ai_otrg", maxSQLIdentLen))
-	auTrg := e.dialect.QuoteIdentifier(clampSQLIdent(spec.TableName+"_au_otrg", maxSQLIdentLen))
-	bdTrg := e.dialect.QuoteIdentifier(clampSQLIdent(spec.TableName+"_bd_otrg", maxSQLIdentLen))
+	aiTrg := e.dialect.QuoteIdentifier(clampSQLIdent(tableName+"_ai_otrg", maxSQLIdentLen))
+	auTrg := e.dialect.QuoteIdentifier(clampSQLIdent(tableName+"_au_otrg", maxSQLIdentLen))
+	bdTrg := e.dialect.QuoteIdentifier(clampSQLIdent(tableName+"_bd_otrg", maxSQLIdentLen))
 	return []string{
 		fmt.Sprintf("DROP TRIGGER IF EXISTS %s.%s%s", qSchema, aiTrg, STATEMENT_TERMINATOR),
 		fmt.Sprintf("DROP TRIGGER IF EXISTS %s.%s%s", qSchema, auTrg, STATEMENT_TERMINATOR),

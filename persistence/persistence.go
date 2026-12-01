@@ -81,6 +81,13 @@ type Dialect interface {
 	BuildInlineIndex(indexName string, cols []string) (string, bool)
 	BuildCreateIndex(table string, indexName string, cols []string, includeCols []string) string
 
+	// Strictly additive / non-destructive delta DDL builders (no DROP TABLE / DROP COLUMN)
+	BuildAddColumn(table string, col dmodelcore.Column, isFK bool) string
+	BuildWidenColumn(table string, prev, curr ColumnSnapshot) []string
+	BuildAddConstraint(table string, constraintDef string) string
+	BuildDropIndex(table string, indexName string) string
+	BuildDropAuditTrigger(schemaName string, tableName string) []string
+
 	// ExecuteOperation runs a single, already-built SQLOperation against tx, a transaction
 	// the CALLER opened and owns the lifecycle of (Begin/Commit/Rollback). It does not
 	// begin, commit, or roll back anything itself. For an INSERT operation it also performs

@@ -3,7 +3,7 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "${SCRIPT_DIR}/common.sh"
 
-load_test_env
+load_test_env 
 cd "${SCRIPT_DIR}/vapp_test" || exit 1
 # start_loadolap_bg
 

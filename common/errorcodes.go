@@ -13,6 +13,7 @@ const (
 	ErrNotImplemented     = "ErrNotImplemented"
 	ErrInvalidType        = "ErrInvalidType"
 	ErrAuthentication     = "ErrAuthentication"
+	ErrPasswordExpired    = "ErrPasswordExpired"
 	ErrInvalidData        = "ErrInvalidData"
 )
 
@@ -23,6 +24,7 @@ var errorDefinitions = map[string]core.ErrorDef{
 	ErrInvalidModule:      {HttpStatus: http.StatusBadRequest, DefaultMessage: "Module invalid"},
 	ErrNotImplemented:     {HttpStatus: http.StatusInternalServerError, DefaultMessage: "Not implemented"},
 	ErrInvalidType:        {HttpStatus: http.StatusInternalServerError, DefaultMessage: "Mismatched types"},
-	ErrAuthentication:     {HttpStatus: http.StatusBadRequest, DefaultMessage: "Auth fail"},
+	ErrAuthentication:     {HttpStatus: http.StatusUnauthorized, DefaultMessage: "Auth fail"},
+	ErrPasswordExpired:    {HttpStatus: http.StatusForbidden, DefaultMessage: "Password has expired"},
 	ErrInvalidData:        {HttpStatus: http.StatusBadRequest, DefaultMessage: "Invalid data"},
 }

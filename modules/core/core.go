@@ -17,6 +17,9 @@ func (m *CoreModule) Execute(ctx context.Context, req *modules.Request) *modules
 		if cleanPath == "sr/transfer" || cleanPath == "servicerequest/transfer" || cleanPath == "service_request/transfer" {
 			return m.handleSRTransfer(ctx, req)
 		}
+		if cleanPath == "up" || cleanPath == "user_password" || cleanPath == "userpassword" {
+			return m.handleSetUserPassword(ctx, req)
+		}
 	}
 	return modbase.Process(ctx, m, req)
 }

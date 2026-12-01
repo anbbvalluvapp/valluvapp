@@ -303,6 +303,14 @@ func ValidateCredentials(ctx context.Context, mnemonic, userId, password string)
 	return validateCredentials(ctx, mnemonic, userId, password)
 }
 
+func ResolveSSOUser(ctx context.Context, mnemonic, candidateUserID, email string) (*common.User, core.Err) {
+	return resolveSSOUser(ctx, mnemonic, candidateUserID, email)
+}
+
+func ChangePassword(ctx context.Context, mnemonic, userId, currentPassword, newPassword string) (time.Time, core.Err) {
+	return changePassword(ctx, mnemonic, userId, currentPassword, newPassword)
+}
+
 func GetAgentModule() (DomainModule, core.Err) {
 	return GetModule("agent")
 }

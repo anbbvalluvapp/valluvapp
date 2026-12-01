@@ -44,12 +44,13 @@ type ActionDefinition struct {
 // --- Identity Layer ---
 
 type User struct {
-	Id          uint64         `json:"id,omitempty"`
-	Mnemonic    string         `json:"tenantId"`
-	UserID      string         `json:"userId"`
-	Username    string         `json:"username"`
-	Role        string         `json:"role"`
-	Preferences map[string]any `json:"preferences,omitempty"`
+	Id           uint64         `json:"id,omitempty"`
+	Mnemonic     string         `json:"tenantId"`
+	UserID       string         `json:"userId"`
+	Username     string         `json:"username"`
+	Role         string         `json:"role"`
+	AuthProvider string         `json:"authProvider,omitempty"`
+	Preferences  map[string]any `json:"preferences,omitempty"`
 }
 
 type UserStore interface {

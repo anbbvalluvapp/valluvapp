@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -259,6 +260,7 @@ func volGenAddress(rng *rand.Rand, loc volGeoLocation, since time.Time) map[stri
 type volHTTPClient struct {
 	baseURL  string
 	mnemonic string
+	isAdmin  bool
 	client   *http.Client
 }
 
@@ -283,6 +285,25 @@ func startVolTestServer(t *testing.T) (string, func()) {
 	return srv.URL, srv.Close
 }
 
+func startVolAdminTestServer(t *testing.T) (string, func()) {
+	t.Helper()
+	if baseURL := strings.TrimRight(os.Getenv("VAPP_TEST_ADMIN_URL"), "/"); baseURL != "" {
+		return baseURL, func() {}
+	}
+	sysCtx := core.GetSysContext()
+	sysCfg := sysCtx.GetConfig()
+	gin.SetMode(gin.TestMode)
+	_, engine, _ := thesvcs.CreateAdminEngine(sysCtx, common.GinConfig{
+		Port:          "0",
+		Mode:          gin.TestMode,
+		Recover:       true,
+		DefaultLocale: "en-US",
+	}, sysCfg)
+	require.NotNil(t, engine, "thesvcs.CreateAdminEngine returned nil gin.Engine")
+	srv := httptest.NewServer(engine)
+	return srv.URL, srv.Close
+}
+
 func newVolHTTPClient(t *testing.T, baseURL, mnemonic string) *volHTTPClient {
 	t.Helper()
 	jar, err := cookiejar.New(nil)
@@ -294,7 +315,28 @@ func newVolHTTPClient(t *testing.T, baseURL, mnemonic string) *volHTTPClient {
 	}
 }
 
-func (c *volHTTPClient) login(t *testing.T, userID, password string) {
+func newVolAdminHTTPClient(t *testing.T, adminBaseURL, mnemonic string) *volHTTPClient {
+	t.Helper()
+	c := newVolHTTPClient(t, adminBaseURL, mnemonic)
+	c.isAdmin = true
+	return c
+}
+
+func (c *volHTTPClient) credsURL() string {
+	if c.isAdmin {
+		return fmt.Sprintf("%s/api/%s/admin/creds", c.baseURL, c.mnemonic)
+	}
+	return fmt.Sprintf("%s/api/%s/creds", c.baseURL, c.mnemonic)
+}
+
+func (c *volHTTPClient) svcURL(module, path string) string {
+	if c.isAdmin {
+		return fmt.Sprintf("%s/api/%s/admin/s/%s/%s", c.baseURL, c.mnemonic, module, strings.TrimLeft(path, "/"))
+	}
+	return fmt.Sprintf("%s/api/%s/s/%s/%s", c.baseURL, c.mnemonic, module, strings.TrimLeft(path, "/"))
+}
+
+func (c *volHTTPClient) loginRaw(t *testing.T, userID, password string) (int, []byte) {
 	t.Helper()
 	body, err := json.Marshal(map[string]string{
 		"mnemonic": c.mnemonic,
@@ -304,7 +346,7 @@ func (c *volHTTPClient) login(t *testing.T, userID, password string) {
 	require.NoError(t, err)
 
 	resp, err := c.client.Post(
-		fmt.Sprintf("%s/api/%s/creds", c.baseURL, c.mnemonic),
+		c.credsURL(),
 		"application/json",
 		bytes.NewReader(body),
 	)
@@ -312,12 +354,52 @@ func (c *volHTTPClient) login(t *testing.T, userID, password string) {
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(resp.Body)
-	require.Equal(t, http.StatusOK, resp.StatusCode, "login %s/%s failed: %s", c.mnemonic, userID, string(raw))
+	return resp.StatusCode, raw
+}
+
+func (c *volHTTPClient) login(t *testing.T, userID, password string) {
+	t.Helper()
+	code, raw := c.loginRaw(t, userID, password)
+	require.Equal(t, http.StatusOK, code, "login %s/%s failed: %s", c.mnemonic, userID, string(raw))
+}
+
+// loginOIDC resolves an SSO user via modules.ResolveSSOUser and attaches an
+// auth_token cookie (AuthProvider: "oidc") to the test HTTP client jar, then
+// verifies GET /api/:mnemonic/auth/session returns 200 OK.
+func (c *volHTTPClient) loginOIDC(t *testing.T, userID string) {
+	t.Helper()
+	sysCtx := core.GetSysContext()
+	tCtx, cerr := modules.InitializeContextForTenant(core.WithIdentity(sysCtx, c.mnemonic, userID, "en_US"), c.mnemonic, time.Now().UTC())
+	require.Nil(t, cerr, "InitializeContextForTenant(%s) failed", c.mnemonic)
+
+	user, cerr := modules.ResolveSSOUser(tCtx, c.mnemonic, userID, "")
+	require.Nil(t, cerr, "ResolveSSOUser(%s/%s) failed", c.mnemonic, userID)
+
+	sid := fmt.Sprintf("%s_%d", user.UserID, time.Now().UTC().UnixNano())
+	token, terr := common.GenerateTokenWithProvider(tCtx, user.UserID, user.Username, 15*time.Minute, sid, core.AUTH_MODE_OIDC)
+	require.Nil(t, terr, "GenerateTokenWithProvider failed for %s/%s", c.mnemonic, userID)
+
+	parsedURL, err := url.Parse(fmt.Sprintf("%s/api/%s/", c.baseURL, c.mnemonic))
+	require.NoError(t, err)
+	c.client.Jar.SetCookies(parsedURL, []*http.Cookie{
+		{
+			Name:     "auth_token",
+			Value:    token,
+			Path:     "/api/" + c.mnemonic,
+			HttpOnly: true,
+		},
+	})
+
+	resp, err := c.client.Get(fmt.Sprintf("%s/api/%s/auth/session", c.baseURL, c.mnemonic))
+	require.NoError(t, err, "GET auth/session failed for %s/%s", c.mnemonic, userID)
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "OIDC session bootstrap failed for %s/%s: %s", c.mnemonic, userID, string(raw))
 }
 
 func (c *volHTTPClient) get(t *testing.T, module, path string) (int, []byte) {
 	t.Helper()
-	url := fmt.Sprintf("%s/api/%s/s/%s/%s", c.baseURL, c.mnemonic, module, strings.TrimLeft(path, "/"))
+	url := c.svcURL(module, path)
 	resp, err := c.client.Get(url)
 	require.NoError(t, err, "GET %s failed", url)
 	defer resp.Body.Close()
@@ -330,7 +412,7 @@ func (c *volHTTPClient) post(t *testing.T, module, path string, payload any) (in
 	body, err := json.Marshal(payload)
 	require.NoError(t, err, "marshal payload for %s/%s", module, path)
 
-	url := fmt.Sprintf("%s/api/%s/s/%s/%s", c.baseURL, c.mnemonic, module, strings.TrimLeft(path, "/"))
+	url := c.svcURL(module, path)
 	resp, err := c.client.Post(url, "application/json", bytes.NewReader(body))
 	require.NoError(t, err, "POST %s failed", url)
 	defer resp.Body.Close()
@@ -340,7 +422,7 @@ func (c *volHTTPClient) post(t *testing.T, module, path string, payload any) (in
 
 func (c *volHTTPClient) del(t *testing.T, module, path string) int {
 	t.Helper()
-	url := fmt.Sprintf("%s/api/%s/s/%s/%s", c.baseURL, c.mnemonic, module, strings.TrimLeft(path, "/"))
+	url := c.svcURL(module, path)
 	req, err := http.NewRequest(http.MethodDelete, url, nil)
 	require.NoError(t, err)
 	resp, err := c.client.Do(req)
@@ -457,6 +539,8 @@ type volUserSpec struct {
 	Sex       string
 	Email     string
 	Phone     string
+	Since     *time.Time
+	Till      *time.Time
 	Grants    []volRoleGrantSpec
 }
 
@@ -533,6 +617,10 @@ func volFindUser(ctx context.Context, coreMod modules.DomainModule, userID strin
 // volEnsureTenantAndCoreUsers leaves an existing tenant, admin (<mnemonic>),
 // or staff (<mnemonic>s) untouched; creates only what is missing.
 func volEnsureTenantAndCoreUsers(t *testing.T, rng *rand.Rand, mnemonic, name, brand, domicile, moduleName string, since time.Time) {
+	volEnsureTenantAndCoreUsersWithAuth(t, rng, mnemonic, name, brand, domicile, moduleName, since, core.AUTH_MODE_LOCAL, nil)
+}
+
+func volEnsureTenantAndCoreUsersWithAuth(t *testing.T, rng *rand.Rand, mnemonic, name, brand, domicile, moduleName string, since time.Time, authMode string, oidcCfg *core.OIDCConfig) {
 	t.Helper()
 	if core.GetSysMnemonic() == "" {
 		t.Skip("system context not initialized; run via vapp test harness with <sysid>.env loaded")
@@ -554,6 +642,8 @@ func volEnsureTenantAndCoreUsers(t *testing.T, rng *rand.Rand, mnemonic, name, b
 			Name:          name,
 			BrandName:     brand,
 			DefaultLocale: "en_US",
+			AuthMode:      authMode,
+			OIDC:          oidcCfg,
 			Modules: []core.ModuleConfig{
 				{Name: "core"},
 				{Name: "agent"},
@@ -612,14 +702,18 @@ func volEnsureTenantAndCoreUsers(t *testing.T, rng *rand.Rand, mnemonic, name, b
 	}, since, till)
 }
 
-// volEnsureUserViaCore leaves an existing user untouched; otherwise creates the user with its initial password inline.
+// volEnsureUserViaCore leaves an existing user untouched (except refreshing an
+// expired password so idempotent volume runs always have an active credential);
+// otherwise creates the user with its initial active password inline.
 func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.DomainModule, u volUserSpec, since, till time.Time) (*coremodel.User, bool) {
 	t.Helper()
 	if existing := volFindUser(ctx, coreMod, u.UserID); existing != nil {
-		t.Logf("[user:%s] already exists (id=%d), leaving untouched", u.UserID, existing.Id)
+		t.Logf("[user:%s] already exists (id=%d), ensuring active password", u.UserID, existing.Id)
+		volEnsureActivePassword(t, ctx, coreMod, existing, u.UserID, u.Password)
 		return existing, false
 	}
 
+	nowUTC := core.ToDate(time.Now().UTC())
 	userPayload := map[string]any{
 		"UserId":       u.UserID,
 		"FirstName":    u.FirstName,
@@ -632,8 +726,7 @@ func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.Dom
 		"Passwords": []map[string]any{
 			{
 				"PasswordHash": common.HashWithSHA256(u.Password),
-				"Since":        since.Format(time.RFC3339),
-				"Till":         till.Format(time.RFC3339),
+				"Since":        nowUTC.Format(time.RFC3339),
 			},
 		},
 	}
@@ -656,7 +749,67 @@ func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.Dom
 	return created, true
 }
 
-func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volScopeNodeSpec, users []volUserSpec, tenantSince time.Time) {
+// volEnsureActivePassword checks whether an existing test user's deterministic password
+// has expired (e.g. from an older DB seed) and refreshes its Till to today + validityDays.
+func volEnsureActivePassword(t *testing.T, ctx context.Context, coreMod modules.DomainModule, existing *coremodel.User, userID, password string) {
+	t.Helper()
+	tenant, tok := core.GetValue(ctx, coremodel.TenantKey)
+	if !tok || tenant.GetId() == 0 || existing == nil || existing.Id == 0 {
+		return
+	}
+	_, cerr := modules.ValidateCredentials(ctx, tenant.Mnemonic, userID, password)
+	if cerr == nil || cerr.Code() != common.ErrPasswordExpired {
+		return
+	}
+
+	dbctx, derr := persistence.GetDatabase(ctx)
+	require.Nil(t, derr, "GetDatabase failed while refreshing password for %s", userID)
+	table := coreMod.GetEntityDefinition("UserPassword")
+	require.NotNil(t, table, "UserPassword table definition not found")
+
+	newTill := core.ToDate(time.Now().UTC()).AddDate(0, 0, core.ResolvePasswordValidityDays(ctx))
+	tillCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Till"))
+	tenantCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.GetTenantColName())
+	userCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("UserId"))
+	idCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Id"))
+
+	var latestID uint64
+	selectQ := fmt.Sprintf(
+		"SELECT %s FROM %s WHERE %s = %s AND %s = %s ORDER BY %s DESC LIMIT 1",
+		idCol, table.FullTableName(),
+		tenantCol, dbctx.Dialect.Placeholder(1),
+		userCol, dbctx.Dialect.Placeholder(2),
+		idCol,
+	)
+	if err := dbctx.DB.QueryRowContext(ctx, selectQ, tenant.GetId(), existing.Id).Scan(&latestID); err != nil || latestID == 0 {
+		return
+	}
+	updateQ := dbctx.Dialect.BuildUpdate(
+		table.FullTableName(),
+		[]string{fmt.Sprintf("%s = %s", tillCol, dbctx.Dialect.Placeholder(1))},
+		fmt.Sprintf("%s = %s AND %s = %s", idCol, dbctx.Dialect.Placeholder(2), tenantCol, dbctx.Dialect.Placeholder(3)),
+	)
+	_, err := dbctx.DB.ExecContext(ctx, updateQ, newTill, latestID, tenant.GetId())
+	require.NoError(t, err, "failed to refresh expired password Till for %s", userID)
+	t.Logf("[user:%s] refreshed expired password id=%d Till -> %s", userID, latestID, newTill.Format(time.DateOnly))
+}
+
+func volRoleCategory(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "ADMIN":
+		return "SYSTEM"
+	case "FINANCE_ANALYST":
+		return "FINANCE"
+	case "AUDITOR":
+		return "AUDIT"
+	case "WARD_SUPERVISOR", "CLINICAL_LEAD":
+		return "CLINICAL"
+	default:
+		return "OPERATIONS"
+	}
+}
+
+func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volScopeNodeSpec, users []volUserSpec, tenantSince time.Time) map[string]uint64 {
 	t.Helper()
 	scopeIDs := make(map[string]uint64, len(scopes))
 	for _, s := range scopes {
@@ -703,7 +856,7 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 				}
 			}
 			code, raw := hc.post(t, "core", "r", map[string]any{
-				"Category":    "SYSTEM",
+				"Category":    volRoleCategory(g.Role),
 				"Code":        g.Role,
 				"Name":        g.Role,
 				"Description": g.Role + " role",
@@ -724,10 +877,20 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 	require.Nil(t, cerr)
 	tCtx = core.WithUserId(tCtx, core.GetSysUserId())
 
+	userIDs := make(map[string]uint64, len(users))
 	userTill := time.Now().UTC().AddDate(3, 0, 0)
 	for _, u := range users {
-		createdUser, newlyCreated := volEnsureUserViaCore(t, tCtx, coreMod, u, tenantSince, userTill)
-		if !newlyCreated {
+		uSince := tenantSince
+		if u.Since != nil && !u.Since.IsZero() {
+			uSince = *u.Since
+		}
+		uTill := userTill
+		if u.Till != nil && !u.Till.IsZero() {
+			uTill = *u.Till
+		}
+		createdUser, newlyCreated := volEnsureUserViaCore(t, tCtx, coreMod, u, uSince, uTill)
+		userIDs[u.UserID] = createdUser.Id
+		if !newlyCreated && volUserHasURAs(t, hc, createdUser.Id) {
 			continue
 		}
 		for _, g := range u.Grants {
@@ -751,6 +914,502 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 				"assign URA %s/%s@%s failed: %s", u.UserID, g.Role, g.ScopeCode, string(raw))
 		}
 	}
+	return userIDs
+}
+
+type volSubCatSpec struct {
+	Code        string
+	Name        string
+	Description string
+}
+
+type volCategorySpec struct {
+	Code          string
+	Name          string
+	Description   string
+	SubCategories []volSubCatSpec
+}
+
+type volUserGroupSpec struct {
+	Code        string
+	Name        string
+	Description string
+	Strategy    string // SELF_ASSIGN | RANDOM
+}
+
+// volProvisionOpsData idempotently seeds ReferenceData, Categories/SubCategories,
+// operational UserGroups (with Managers and M2M business user memberships), and
+// a realistic mix of ServiceRequests/tickets exercising RANDOM, SELF_ASSIGN,
+// explicit group-member, and direct-user routing.
+func volProvisionOpsData(
+	t *testing.T,
+	adminHC *volHTTPClient,
+	hc *volHTTPClient,
+	rng *rand.Rand,
+	mnemonic string,
+	tenantSince, now time.Time,
+	users []volUserSpec,
+	userIDs map[string]uint64,
+	groups []volUserGroupSpec,
+	categories []volCategorySpec,
+) {
+	t.Helper()
+
+	// 1. Standard ReferenceData (PRIORITY, SEVERITY, STATUS, KIND)
+	refSeeds := []struct {
+		Category string
+		Code     string
+		Label    string
+		Seq      int
+		Color    string
+	}{
+		{"PRIORITY", "P1", "Urgent (P1)", 1, "#dc2626"},
+		{"PRIORITY", "P2", "High (P2)", 2, "#ea580c"},
+		{"PRIORITY", "P3", "Medium (P3)", 3, "#ca8a04"},
+		{"PRIORITY", "P4", "Low (P4)", 4, "#2563eb"},
+		{"SEVERITY", "CRITICAL", "Critical", 1, "#991b1b"},
+		{"SEVERITY", "HIGH", "High", 2, "#dc2626"},
+		{"SEVERITY", "MEDIUM", "Medium", 3, "#d97706"},
+		{"SEVERITY", "LOW", "Low", 4, "#059669"},
+		{"STATUS", "OPEN", "Open", 1, "#2563eb"},
+		{"STATUS", "IN_PROGRESS", "In Progress", 2, "#7c3aed"},
+		{"STATUS", "PENDING", "Pending", 3, "#d97706"},
+		{"STATUS", "RESOLVED", "Resolved", 4, "#059669"},
+		{"STATUS", "CLOSED", "Closed", 5, "#475569"},
+		{"KIND", "REQUEST", "Service Request", 1, "#2563eb"},
+		{"KIND", "TASK", "Operational Task", 2, "#0891b2"},
+		{"KIND", "INCIDENT", "Incident", 3, "#dc2626"},
+		{"KIND", "CHANGE", "Change Request", 4, "#7c3aed"},
+	}
+	for _, rf := range refSeeds {
+		if gCode, gRaw := adminHC.get(t, "core", "ref/Code="+rf.Code); gCode == http.StatusOK && extractIDFromJSON(gRaw) > 0 {
+			continue
+		}
+		code, raw := adminHC.post(t, "core", "ref", map[string]any{
+			"Category":   rf.Category,
+			"Code":       rf.Code,
+			"Label":      rf.Label,
+			"DisplaySeq": rf.Seq,
+			"ColorCode":  rf.Color,
+		})
+		require.Contains(t, volWriteOKStatuses, code, "create ReferenceData %s/%s failed: %s", rf.Category, rf.Code, string(raw))
+	}
+
+	// 2. Domain-Tailored Categories & SubCategories
+	type catPair struct {
+		CatID    uint64
+		SubCatID uint64
+		CatName  string
+		SubName  string
+	}
+	catPairs := make([]catPair, 0, len(categories)*3)
+	for ci, cat := range categories {
+		var catID uint64
+		if gCode, gRaw := adminHC.get(t, "core", "cat/Code="+cat.Code); gCode == http.StatusOK {
+			catID = extractIDFromJSON(gRaw)
+		}
+		if catID == 0 {
+			code, raw := adminHC.post(t, "core", "cat", map[string]any{
+				"Code":        cat.Code,
+				"Name":        cat.Name,
+				"Description": cat.Description,
+				"DisplaySeq":  ci + 1,
+			})
+			require.Contains(t, volWriteOKStatuses, code, "create Category %s failed: %s", cat.Code, string(raw))
+			catID = extractIDFromJSON(raw)
+		}
+		require.NotZero(t, catID, "Category %s returned zero id", cat.Code)
+
+		for si, sc := range cat.SubCategories {
+			var subID uint64
+			if gCode, gRaw := adminHC.get(t, "core", "scat/Code="+sc.Code); gCode == http.StatusOK {
+				subID = extractIDFromJSON(gRaw)
+			}
+			if subID == 0 {
+				code, raw := adminHC.post(t, "core", "scat", map[string]any{
+					"Category":    map[string]any{"Id": catID},
+					"Code":        sc.Code,
+					"Name":        sc.Name,
+					"Description": sc.Description,
+					"DisplaySeq":  si + 1,
+				})
+				require.Contains(t, volWriteOKStatuses, code, "create SubCategory %s failed: %s", sc.Code, string(raw))
+				subID = extractIDFromJSON(raw)
+			}
+			if subID > 0 {
+				catPairs = append(catPairs, catPair{CatID: catID, SubCatID: subID, CatName: cat.Name, SubName: sc.Name})
+			}
+		}
+	}
+
+	// 3. Collect active business users (exclude tenant admin <mnemonic> to preserve control/business separation)
+	bizUIDs := make([]uint64, 0, len(users))
+	for _, u := range users {
+		if core.IsTenantAdminUser(u.UserID, mnemonic) {
+			continue
+		}
+		if id := userIDs[u.UserID]; id > 0 {
+			bizUIDs = append(bizUIDs, id)
+		}
+	}
+	if len(bizUIDs) == 0 || len(groups) == 0 {
+		return
+	}
+
+	// 4. Provision Operational UserGroups with Manager and M2M User Memberships
+	type groupRecord struct {
+		ID        uint64
+		Code      string
+		Strategy  string
+		MemberIDs []uint64
+	}
+	provisionedGroups := make([]groupRecord, 0, len(groups))
+	for gi, g := range groups {
+		memberCount := min(7, len(bizUIDs))
+		memberIDs := make([]uint64, 0, memberCount)
+		memberRefs := make([]map[string]any, 0, memberCount)
+		seen := make(map[uint64]bool, memberCount)
+		for m := 0; m < memberCount; m++ {
+			uid := bizUIDs[(gi*5+m)%len(bizUIDs)]
+			if !seen[uid] {
+				seen[uid] = true
+				memberIDs = append(memberIDs, uid)
+				memberRefs = append(memberRefs, map[string]any{"Id": uid})
+			}
+		}
+		managerID := memberIDs[0]
+
+		var gid uint64
+		if gCode, gRaw := adminHC.get(t, "core", "ug/Code="+g.Code); gCode == http.StatusOK {
+			gid = extractIDFromJSON(gRaw)
+		}
+		if gid == 0 {
+			code, raw := adminHC.post(t, "core", "ug", map[string]any{
+				"Code":               g.Code,
+				"Name":               g.Name,
+				"Description":        g.Description,
+				"AssignmentStrategy": g.Strategy,
+				"Manager":            map[string]any{"Id": managerID},
+				"Users":              memberRefs,
+				"Since":              tenantSince.Format(time.RFC3339),
+			})
+			require.Contains(t, volWriteOKStatuses, code, "create UserGroup %s failed: %s", g.Code, string(raw))
+			gid = extractIDFromJSON(raw)
+		}
+		require.NotZero(t, gid, "UserGroup %s returned zero id", g.Code)
+		provisionedGroups = append(provisionedGroups, groupRecord{
+			ID:        gid,
+			Code:      g.Code,
+			Strategy:  g.Strategy,
+			MemberIDs: memberIDs,
+		})
+	}
+
+	// 5. Provision 24 Realistic ServiceRequests/Tickets with Varied Routing, Statuses & Priorities
+	prefix := strings.ToUpper(mnemonic[:min(3, len(mnemonic))])
+	kinds := []string{"REQUEST", "TASK", "INCIDENT", "CHANGE"}
+	statuses := []string{"OPEN", "IN_PROGRESS", "PENDING", "RESOLVED", "CLOSED"}
+	priorities := []string{"P1", "P2", "P3", "P4"}
+	severities := []string{"CRITICAL", "HIGH", "MEDIUM", "LOW"}
+
+	var randomGroups, selfGroups []groupRecord
+	for _, gr := range provisionedGroups {
+		if strings.EqualFold(gr.Strategy, coremodel.GroupStrategyRandom) {
+			randomGroups = append(randomGroups, gr)
+		} else {
+			selfGroups = append(selfGroups, gr)
+		}
+	}
+
+	const numTickets = 24
+	for i := 0; i < numTickets; i++ {
+		reqNum := fmt.Sprintf("SR-%s-%04d", prefix, i+1)
+		if gCode, gRaw := hc.get(t, "core", "sr/RequestNumber="+reqNum); gCode == http.StatusOK && extractIDFromJSON(gRaw) > 0 {
+			continue
+		}
+		openDate := now.AddDate(0, 0, -(1 + rng.Intn(180)))
+		status := statuses[i%len(statuses)]
+		kind := kinds[i%len(kinds)]
+		prio := priorities[i%len(priorities)]
+		sev := severities[i%len(severities)]
+
+		cp := catPairs[i%len(catPairs)]
+		srPayload := map[string]any{
+			"RequestNumber": reqNum,
+			"OpeningDate":   openDate.Format(time.RFC3339),
+			"Kind":          kind,
+			"Status":        status,
+			"Severity":      sev,
+			"Priority":      prio,
+			"Category":      map[string]any{"Id": cp.CatID},
+			"SubCategory":   map[string]any{"Id": cp.SubCatID},
+			"Title":         fmt.Sprintf("[%s] %s - Case #%02d", cp.CatName, cp.SubName, i+1),
+			"Description":   fmt.Sprintf("Operational %s for %s / %s seeded for tenant %s.", strings.ToLower(kind), cp.CatName, cp.SubName, mnemonic),
+		}
+		if status == "RESOLVED" || status == "CLOSED" {
+			closeDate := openDate.AddDate(0, 0, 1+rng.Intn(14))
+			if closeDate.After(now) {
+				closeDate = now
+			}
+			srPayload["ClosingDate"] = closeDate.Format(time.RFC3339)
+		}
+
+		switch i % 4 {
+		case 0: // RANDOM group -> auto-assigned to a random active group member by srLifecycleHook
+			gr := provisionedGroups[i%len(provisionedGroups)]
+			if len(randomGroups) > 0 {
+				gr = randomGroups[(i/4)%len(randomGroups)]
+			}
+			srPayload["AssignedGroup"] = map[string]any{"Id": gr.ID}
+		case 1: // SELF_ASSIGN group -> queued for member self-assignment
+			gr := provisionedGroups[i%len(provisionedGroups)]
+			if len(selfGroups) > 0 {
+				gr = selfGroups[(i/4)%len(selfGroups)]
+			}
+			srPayload["AssignedGroup"] = map[string]any{"Id": gr.ID}
+		case 2: // Explicit group + active member user
+			gr := provisionedGroups[i%len(provisionedGroups)]
+			srPayload["AssignedGroup"] = map[string]any{"Id": gr.ID}
+			srPayload["AssignedUser"] = map[string]any{"Id": gr.MemberIDs[i%len(gr.MemberIDs)]}
+		case 3: // Direct user assignment (no group)
+			srPayload["AssignedUser"] = map[string]any{"Id": bizUIDs[i%len(bizUIDs)]}
+		}
+
+		code, raw := hc.post(t, "core", "sr", srPayload)
+		require.Contains(t, volWriteOKStatuses, code, "create ServiceRequest %s failed: %s", reqNum, string(raw))
+	}
+}
+
+func volUserHasURAs(t *testing.T, hc *volHTTPClient, userIDPK uint64) bool {
+	t.Helper()
+	if userIDPK == 0 {
+		return false
+	}
+	code, raw := hc.get(t, "core", fmt.Sprintf("ura/UserId=%d", userIDPK))
+	return code == http.StatusOK && extractIDFromJSON(raw) > 0
+}
+
+// volCoreUserSpecs builds full-history concurrent-with-tenant.Since URA grants for
+// <mnemonic> (tenant admin) and <mnemonic>s (tenant staff) so OLAP queries across
+// the full tenant timeline work seamlessly.
+func volCoreUserSpecs(mnemonic, rootScopeCode, allStates, allBranches, allFacilities string, tenantSince, now time.Time, staffRoles []string) []volUserSpec {
+	futureTill := volDatePtr(now.Year()+2, 12, 31)
+	adminGrants := []volRoleGrantSpec{
+		{Role: "ADMIN", ScopeCode: rootScopeCode, ScopeMode: "ANY", States: allStates, Branches: allBranches, Facilities: allFacilities, Since: tenantSince, Till: futureTill},
+		{Role: "MANAGER", ScopeCode: rootScopeCode, ScopeMode: "ANY", States: allStates, Branches: allBranches, Facilities: allFacilities, Since: tenantSince, Till: futureTill},
+		{Role: "FINANCE_ANALYST", ScopeCode: rootScopeCode, ScopeMode: "ANY", States: allStates, Branches: allBranches, Facilities: allFacilities, Since: tenantSince, Till: futureTill},
+	}
+	staffGrants := make([]volRoleGrantSpec, 0, len(staffRoles))
+	for _, r := range staffRoles {
+		staffGrants = append(staffGrants, volRoleGrantSpec{
+			Role: r, ScopeCode: rootScopeCode, ScopeMode: "ANY",
+			States: allStates, Branches: allBranches, Facilities: allFacilities,
+			Since: tenantSince, Till: futureTill,
+		})
+	}
+	return []volUserSpec{
+		{UserID: mnemonic, Password: volPasswordFor(mnemonic), Grants: adminGrants},
+		{UserID: mnemonic + "s", Password: volPasswordFor(mnemonic + "s"), Grants: staffGrants},
+	}
+}
+
+// volGenerateCohortUsers creates a deterministic cohort of `count` users per tenant
+// with a rich mix of roles, regional/local ScopeGroups, ScopeModes (ANY/OPS/PARTY),
+// and temporal windows (full-tenure, overlapping, contiguous, gapped, expired, recent).
+func volGenerateCohortUsers(
+	rng *rand.Rand,
+	domicile, domain string,
+	baseSeq int,
+	tenantSince, now time.Time,
+	scopes []volScopeNodeSpec,
+	rolePool []string,
+	count int,
+) []volUserSpec {
+	scopeModes := []string{"ANY", "OPS", "PARTY"}
+	// Prefer non-global scopes with actual geo codes when available
+	geoScopes := make([]volScopeNodeSpec, 0, len(scopes))
+	for _, s := range scopes {
+		if s.States != "" || s.Branches != "" || s.Facilities != "" {
+			geoScopes = append(geoScopes, s)
+		}
+	}
+	if len(geoScopes) == 0 {
+		geoScopes = scopes
+	}
+
+	pickCSVSubset := func(csv string, idx int) string {
+		if csv == "" {
+			return ""
+		}
+		parts := strings.Split(csv, ",")
+		if len(parts) <= 2 {
+			return csv
+		}
+		a := strings.TrimSpace(parts[idx%len(parts)])
+		b := strings.TrimSpace(parts[(idx+1)%len(parts)])
+		if a == b {
+			return a
+		}
+		return a + "," + b
+	}
+
+	spanYears := int(now.Sub(tenantSince).Hours() / (24 * 365))
+	if spanYears < 4 {
+		spanYears = 4
+	}
+	futureTill := volDatePtr(now.Year()+2, 12, 31)
+	users := make([]volUserSpec, 0, count)
+
+	for i := 0; i < count; i++ {
+		sc1 := geoScopes[i%len(geoScopes)]
+		sc2 := geoScopes[(i+1)%len(geoScopes)]
+		r1 := rolePool[i%len(rolePool)]
+		r2 := rolePool[(i+2)%len(rolePool)]
+		mode1 := scopeModes[i%len(scopeModes)]
+		mode2 := scopeModes[(i+1)%len(scopeModes)]
+
+		var grants []volRoleGrantSpec
+		var uSince *time.Time
+		switch i % 6 {
+		case 0: // Full-tenure active across a regional scope
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: "ANY", States: sc1.States, Branches: sc1.Branches, Facilities: sc1.Facilities, Since: tenantSince, Till: futureTill},
+			}
+		case 1: // Overlapping multi-role across two scopes and modes
+			s1 := tenantSince.AddDate(1+(i%3), 0, 0)
+			t1 := now.AddDate(-1, 0, 0)
+			s2 := now.AddDate(-3, 0, 0)
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: sc1.States, Branches: sc1.Branches, Facilities: sc1.Facilities, Since: s1, Till: &t1},
+				{Role: r2, ScopeCode: sc2.Code, ScopeMode: mode2, States: sc2.States, Branches: sc2.Branches, Facilities: sc2.Facilities, Since: s2, Till: futureTill},
+			}
+		case 2: // Contiguous back-to-back stitched tenures
+			mid := tenantSince.AddDate(spanYears/2, 0, 0)
+			midEnd := mid.AddDate(0, 0, -1)
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: sc1.States, Branches: sc1.Branches, Facilities: sc1.Facilities, Since: tenantSince.AddDate(1, 0, 0), Till: &midEnd},
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: sc1.States, Branches: sc1.Branches, Facilities: sc1.Facilities, Since: mid, Till: futureTill},
+			}
+		case 3: // Gapped historical + current tenure
+			s1 := tenantSince.AddDate(1, 0, 0)
+			t1 := tenantSince.AddDate(spanYears/2-1, 0, 0)
+			s2 := now.AddDate(-2, 0, 0)
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: pickCSVSubset(sc1.States, i), Branches: pickCSVSubset(sc1.Branches, i), Facilities: pickCSVSubset(sc1.Facilities, i), Since: s1, Till: &t1},
+				{Role: r2, ScopeCode: sc2.Code, ScopeMode: mode2, States: pickCSVSubset(sc2.States, i+1), Branches: pickCSVSubset(sc2.Branches, i+1), Facilities: pickCSVSubset(sc2.Facilities, i+1), Since: s2, Till: futureTill},
+			}
+		case 4: // Expired role grants (historical analyst/manager who moved out of role)
+			s1 := tenantSince.AddDate(2, 0, 0)
+			t1 := now.AddDate(-1-(i%2), -3, 0)
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: sc1.States, Branches: sc1.Branches, Facilities: sc1.Facilities, Since: s1, Till: &t1},
+			}
+		case 5: // Recent hire scoped to a local state/branch/facility subset
+			s1 := now.AddDate(-1, -(i % 6), 0)
+			uSince = &s1
+			grants = []volRoleGrantSpec{
+				{Role: r1, ScopeCode: sc1.Code, ScopeMode: mode1, States: pickCSVSubset(sc1.States, i), Branches: pickCSVSubset(sc1.Branches, i), Facilities: pickCSVSubset(sc1.Facilities, i), Since: s1, Till: futureTill},
+			}
+		}
+
+		u := volBuildPersonaUser(rng, domicile, domain, baseSeq+i, grants)
+		u.Since = uSince
+		users = append(users, u)
+	}
+	return users
+}
+
+// volVerifyNegativeAuthUsers provisions (without ever extending/refreshing) two
+// negative-test users per tenant — one with an expired User record (<mnemonic>expu)
+// and one with an expired UserPassword record (<mnemonic>expp) — and asserts the
+// exact authentication failure contracts (401 vs 403 PASSWORD_EXPIRED).
+func volVerifyNegativeAuthUsers(t *testing.T, baseURL, mnemonic, domicile, domain string, tenantSince time.Time) {
+	t.Helper()
+	sysCtx := core.GetSysContext()
+	coreMod, cerr := modules.GetModule("core")
+	require.Nil(t, cerr)
+	tCtx, cerr := modules.InitializeContextForTenant(core.WithUserId(sysCtx, core.GetSysUserId()), mnemonic, time.Now().UTC())
+	require.Nil(t, cerr)
+	tCtx = core.WithUserId(tCtx, core.GetSysUserId())
+
+	today := core.ToDate(time.Now().UTC())
+	yesterday := today.AddDate(0, 0, -1)
+	futureTill := today.AddDate(2, 0, 0)
+
+	// 1. Expired User (<mnemonic>expu) with active password — NEVER extend user.Till
+	expUserID := mnemonic + "expu"
+	expUserPwd := volPasswordFor(expUserID)
+	if volFindUser(tCtx, coreMod, expUserID) == nil {
+		payload := map[string]any{
+			"UserId":       expUserID,
+			"FirstName":    "Expired",
+			"LastName":     "User",
+			"Sex":          "M",
+			"Email":        fmt.Sprintf("%s@%s", expUserID, domain),
+			"PrimaryPhone": "+1-555-010-0001",
+			"Since":        tenantSince.Format(time.RFC3339),
+			"Till":         yesterday.Format(time.RFC3339),
+			"Passwords": []map[string]any{
+				{
+					"PasswordHash": common.HashWithSHA256(expUserPwd),
+					"Since":        today.Format(time.RFC3339),
+				},
+			},
+		}
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		resp := coreMod.Execute(tCtx, &modules.Request{Path: "/u", Method: http.MethodPost, Body: body})
+		require.NotNil(t, resp)
+		require.Nil(t, resp.Error, "create expired user %s failed", expUserID)
+	}
+
+	// 2. Active User with Expired Password (<mnemonic>expp) — NEVER extend password.Till
+	expPwdUserID := mnemonic + "expp"
+	expPwd := volPasswordFor(expPwdUserID)
+	if volFindUser(tCtx, coreMod, expPwdUserID) == nil {
+		pwdSince := today.AddDate(0, 0, -120)
+		pwdTill := today.AddDate(0, 0, -30)
+		payload := map[string]any{
+			"UserId":       expPwdUserID,
+			"FirstName":    "Expired",
+			"LastName":     "Password",
+			"Sex":          "F",
+			"Email":        fmt.Sprintf("%s@%s", expPwdUserID, domain),
+			"PrimaryPhone": "+1-555-010-0002",
+			"Since":        tenantSince.Format(time.RFC3339),
+			"Till":         futureTill.Format(time.RFC3339),
+			"Passwords": []map[string]any{
+				{
+					"PasswordHash": common.HashWithSHA256(expPwd),
+					"Since":        pwdSince.Format(time.RFC3339),
+					"Till":         pwdTill.Format(time.RFC3339),
+				},
+			},
+		}
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		resp := coreMod.Execute(tCtx, &modules.Request{Path: "/u", Method: http.MethodPost, Body: body})
+		require.NotNil(t, resp)
+		require.Nil(t, resp.Error, "create expired-password user %s failed", expPwdUserID)
+	}
+
+	negClient := newVolHTTPClient(t, baseURL, mnemonic)
+
+	// Expired user must be rejected with 401 Unauthorized
+	code, raw := negClient.loginRaw(t, expUserID, expUserPwd)
+	assert.Equal(t, http.StatusUnauthorized, code, "expected 401 for expired user %s/%s, got %d: %s", mnemonic, expUserID, code, string(raw))
+
+	// Active user with expired password + correct password must return 403 PASSWORD_EXPIRED
+	code, raw = negClient.loginRaw(t, expPwdUserID, expPwd)
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 PASSWORD_EXPIRED for %s/%s, got %d: %s", mnemonic, expPwdUserID, code, string(raw))
+	var errBody map[string]any
+	if err := json.Unmarshal(raw, &errBody); err == nil {
+		assert.Equal(t, "PASSWORD_EXPIRED", errBody["code"], "expected PASSWORD_EXPIRED code for %s/%s", mnemonic, expPwdUserID)
+	}
+
+	// Active user with expired password + WRONG password must return 401 (no expiry leak)
+	code, raw = negClient.loginRaw(t, expPwdUserID, "wrongpassword123")
+	assert.Equal(t, http.StatusUnauthorized, code, "expected 401 for wrong password on expired-pwd user %s/%s, got %d: %s", mnemonic, expPwdUserID, code, string(raw))
 }
 
 func volBuildPersonaUser(rng *rand.Rand, domicile, domain string, seq int, grants []volRoleGrantSpec) volUserSpec {
@@ -836,27 +1495,70 @@ func volProgress(t *testing.T, label string, current, total int) {
 }
 
 // -----------------------------------------------------------------------------
-// TEST 1: HCPayer (Tenant: ayush, Since: 15 years ago, India Domicile)
+// TEST 1: HCPayer (Tenant: ayush [local] & kural [oidc], Since: 15 years ago, India Domicile)
 // -----------------------------------------------------------------------------
 
 func TestVolumes_HCPayer(t *testing.T) {
+	runHCPayerVolumeSuite(t, "ayush", "Ayush Health Insurance India Ltd", "AyushHealth", "ayushhealth.in", 20261127, core.AUTH_MODE_LOCAL, nil)
+}
+
+func TestVolumes_HCPayer_Kural_OIDC(t *testing.T) {
+	oidcCfg := &core.OIDCConfig{
+		IssuerURL:         "http://localhost:8085/default",
+		InternalIssuerURL: "http://oidc-mock:8080/default",
+		ClientID:          "valluvapp-kural",
+		UserIDClaim:       "sub",
+		Label:             "Sign in with Mock OIDC",
+	}
+	runHCPayerVolumeSuite(t, "kural", "Kural Health Assurance Ltd", "Kural Health", "kuralhealth.in", 20261130, core.AUTH_MODE_OIDC, oidcCfg)
+}
+
+func runHCPayerVolumeSuite(t *testing.T, mnemonic, tenantName, brandName, domain string, seed int64, authMode string, oidcCfg *core.OIDCConfig) {
 	const (
-		mnemonic = "ayush"
 		domicile = "IN"
-		domain   = "ayushhealth.in"
 		numRoots = 1000 // 1,000 subscribers -> ~10,000+ dependents, enrollments, bills, claims
 	)
 	now := time.Now().UTC()
 	tenantSince := now.AddDate(-15, 0, 0)
 	runTag := fmt.Sprintf("%04d", now.Unix()%10000)
-	rng := rand.New(rand.NewSource(20261127))
+	rng := rand.New(rand.NewSource(seed))
+	isOIDC := authMode == core.AUTH_MODE_OIDC
+	polPrefix := strings.ToUpper(mnemonic[:min(3, len(mnemonic))])
 
-	// 1. Ensure Tenant, Admin (ayush / ayushpwd) & Staff (ayushs / ayushspwd)
-	volEnsureTenantAndCoreUsers(t, rng, mnemonic, "Ayush Health Insurance India Ltd", "AyushHealth", domicile, "hcpayer", tenantSince)
+	// 1. Ensure Tenant, Admin (<mnemonic>) & Staff (<mnemonic>s)
+	volEnsureTenantAndCoreUsersWithAuth(t, rng, mnemonic, tenantName, brandName, domicile, "hcpayer", tenantSince, authMode, oidcCfg)
 	baseURL, stopServer := startVolTestServer(t)
 	defer stopServer()
+	adminURL, stopAdmin := startVolAdminTestServer(t)
+	defer stopAdmin()
+
+	// Admin plane: <mnemonic> logs in via local password only; <mnemonic>s is rejected (403)
+	adminHC := newVolAdminHTTPClient(t, adminURL, mnemonic)
+	nonAdminCode, _ := adminHC.loginRaw(t, mnemonic+"s", volPasswordFor(mnemonic+"s"))
+	assert.Equal(t, http.StatusForbidden, nonAdminCode, "expected 403 for non-admin %ss on admin plane", mnemonic)
+	adminHC.login(t, mnemonic, volPasswordFor(mnemonic))
+
+	// Business plane: <mnemonic> is rejected (403); <mnemonic>s logs in via local or OIDC
 	hc := newVolHTTPClient(t, baseURL, mnemonic)
-	hc.login(t, mnemonic, volPasswordFor(mnemonic))
+	adminOnAppCode, _ := hc.loginRaw(t, mnemonic, volPasswordFor(mnemonic))
+	assert.Equal(t, http.StatusForbidden, adminOnAppCode, "expected 403 for tenant admin %s on business plane", mnemonic)
+	if isOIDC {
+		cfgResp, err := hc.client.Get(fmt.Sprintf("%s/api/%s/auth/config", baseURL, mnemonic))
+		require.NoError(t, err)
+		cfgRaw, _ := io.ReadAll(cfgResp.Body)
+		cfgResp.Body.Close()
+		require.Equal(t, http.StatusOK, cfgResp.StatusCode, "GET auth/config failed: %s", string(cfgRaw))
+		var cfgBody map[string]any
+		require.NoError(t, json.Unmarshal(cfgRaw, &cfgBody))
+		assert.Equal(t, "oidc", cfgBody["authMode"])
+
+		blockedCode, _ := hc.loginRaw(t, mnemonic+"s", volPasswordFor(mnemonic+"s"))
+		assert.Equal(t, http.StatusForbidden, blockedCode, "expected 403 for local /creds on pure oidc tenant %s", mnemonic)
+
+		hc.loginOIDC(t, mnemonic+"s")
+	} else {
+		hc.login(t, mnemonic+"s", volPasswordFor(mnemonic+"s"))
+	}
 
 	// 2. Provision Hierarchical ScopeGroups (WORLD -> INDIA -> Zones -> States)
 	scopes := []volScopeNodeSpec{
@@ -893,9 +1595,35 @@ func TestVolumes_HCPayer(t *testing.T) {
 		{Role: "FINANCE_ANALYST", ScopeCode: "SOUTH", ScopeMode: "PARTY", States: "TN", Since: now.AddDate(-2, 0, 0), Till: volDatePtr(now.Year()+1, 12, 31)},
 	})
 
-	volProvisionScopesAndUsers(t, hc, scopes, []volUserSpec{
-		execUser, multiUser, stitchUser, histUser, dualModeUser, localUser,
-	}, tenantSince)
+	coreUsers := volCoreUserSpecs(mnemonic, "INDIA", "TN,KA,KL,AP,DL,UP,HR,PB,MH,GJ,RJ,WB,OR", "", "", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER"})
+	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 100, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "CLAIMS_ADJUDICATOR", "AUDITOR"}, 24)
+	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, cohortUsers...)
+
+	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
+		[]volUserGroupSpec{
+			{Code: "CLAIMS_ADJ", Name: "Claims Adjudication Desk", Description: "Reviews medical claims, pre-authorizations, and denial appeals.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "BILLING_OPS", Name: "Premium & Billing Operations", Description: "Handles premium invoices, payment reconciliation, and broker commissions.", Strategy: coremodel.GroupStrategySelfAssign},
+			{Code: "MEMBER_CARE", Name: "Member Enrollment & Support", Description: "Manages subscriber onboarding, dependent updates, and policy renewals.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "FRAUD_SIU", Name: "Special Investigations Unit", Description: "Audits anomalous claim spikes, duplicate filings, and provider compliance.", Strategy: coremodel.GroupStrategySelfAssign},
+		},
+		[]volCategorySpec{
+			{Code: "CLAIMS", Name: "Claims & Adjudication", Description: "Medical claim processing and appeals", SubCategories: []volSubCatSpec{
+				{Code: "PREAUTH", Name: "Pre-Authorization", Description: "Cashless hospitalization pre-auth review"},
+				{Code: "REIMBURSEMENT", Name: "Claim Reimbursement", Description: "Post-discharge reimbursement adjudication"},
+				{Code: "DENIAL_APPEAL", Name: "Denial Appeal", Description: "Escalated review of denied claims"},
+			}},
+			{Code: "BILLING", Name: "Premium & Billing", Description: "Subscriber billing and broker payouts", SubCategories: []volSubCatSpec{
+				{Code: "INVOICE_DISPUTE", Name: "Invoice Dispute", Description: "Installment or tax calculation discrepancy"},
+				{Code: "COMMISSION_PAYOUT", Name: "Commission Payout", Description: "Broker commission reconciliation"},
+			}},
+			{Code: "ENROLLMENT", Name: "Enrollment & Member Services", Description: "Policy and member lifecycle requests", SubCategories: []volSubCatSpec{
+				{Code: "DEPENDENT_ADD", Name: "Dependent Addition", Description: "Add spouse, child, or parent to policy"},
+				{Code: "POLICY_RENEWAL", Name: "Policy Renewal", Description: "Annual policy renewal and tier upgrade"},
+			}},
+		},
+	)
 
 	// 4. Start Background OLAP Drainer
 	stopDrain := startBackgroundOLAPDrainer(t, "hcpayermodel")
@@ -911,7 +1639,7 @@ func TestVolumes_HCPayer(t *testing.T) {
 
 	policyIDs := make([]uint64, 0, len(inPlanNames))
 	for p, planName := range inPlanNames {
-		policyNum := fmt.Sprintf("AYU-POL-%02d", p+1)
+		policyNum := fmt.Sprintf("%s-POL-%02d", polPrefix, p+1)
 		if gCode, gRaw := hc.get(t, "hcpayer", "p/PolicyNumber="+policyNum); gCode == http.StatusOK {
 			if existingID := extractIDFromJSON(gRaw); existingID > 0 {
 				policyIDs = append(policyIDs, existingID)
@@ -920,7 +1648,7 @@ func TestVolumes_HCPayer(t *testing.T) {
 		}
 		code, raw := hc.post(t, "hcpayer", "p", map[string]any{
 			"PolicyNumber":      policyNum,
-			"PolicyGroupNo":     fmt.Sprintf("GRP-AYU-%02d", p+1),
+			"PolicyGroupNo":     fmt.Sprintf("GRP-%s-%02d", polPrefix, p+1),
 			"PlanName":          planName,
 			"PlanTier":          planTiers[p%len(planTiers)],
 			"CoverageScope":     "FAMILY_FLOATER",
@@ -1107,15 +1835,46 @@ func TestVolumes_HCPayer(t *testing.T) {
 
 	stopDrain()
 
-	// 6. Verify Spatio-Temporal OLAP Entitlements for Concurrent Multi-Role User
-	multiClient := newVolHTTPClient(t, baseURL, mnemonic)
-	multiClient.login(t, multiUser.UserID, multiUser.Password)
+	// 6. Verify Spatio-Temporal OLAP Entitlements (Business Staff + Concurrent Multi-Role User)
+	code, raw := hc.execOLAPTool(t, "claims_analysis", map[string]any{"group_by": []string{"status"}}, "2024", "INDIA", "MANAGER")
+	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %ss INDIA 2024: %s", mnemonic, string(raw))
 
-	code, raw := multiClient.execOLAPTool(t, "claims_analysis", map[string]any{"group_by": []string{"status"}}, "Q2 2023", "NORTH", "MANAGER")
+	multiClient := newVolHTTPClient(t, baseURL, mnemonic)
+	if isOIDC {
+		multiClient.loginOIDC(t, multiUser.UserID)
+	} else {
+		multiClient.login(t, multiUser.UserID, multiUser.Password)
+	}
+
+	code, raw = multiClient.execOLAPTool(t, "claims_analysis", map[string]any{"group_by": []string{"status"}}, "Q2 2023", "NORTH", "MANAGER")
 	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %s NORTH Q2 2023: %s", multiUser.UserID, string(raw))
 
 	code, _ = multiClient.execOLAPTool(t, "claims_analysis", map[string]any{"group_by": []string{"status"}}, "H2 2025", "NORTH", "MANAGER")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s NORTH H2 2025", multiUser.UserID)
+
+	// 7. Negative Auth Tests (Expired User & Expired Password for local; Expired User SSO rejection for oidc)
+	if isOIDC {
+		sysCtx := core.GetSysContext()
+		tCtx, cerr := modules.InitializeContextForTenant(core.WithIdentity(sysCtx, mnemonic, core.GetSysUserId(), "en_US"), mnemonic, time.Now().UTC())
+		require.Nil(t, cerr)
+		coreMod, _ := modules.GetModule("core")
+		expUserID := mnemonic + "expu"
+		if volFindUser(tCtx, coreMod, expUserID) == nil {
+			today := core.ToDate(time.Now().UTC())
+			body, _ := json.Marshal(map[string]any{
+				"UserId": expUserID, "FirstName": "Expired", "LastName": "SSOUser", "Sex": "M",
+				"Email": fmt.Sprintf("%s@%s", expUserID, domain), "PrimaryPhone": "+1-555-010-0009",
+				"Since": tenantSince.Format(time.RFC3339), "Till": today.AddDate(0, 0, -1).Format(time.RFC3339),
+			})
+			resp := coreMod.Execute(tCtx, &modules.Request{Path: "/u", Method: http.MethodPost, Body: body})
+			require.NotNil(t, resp)
+			require.Nil(t, resp.Error)
+		}
+		_, ssoErr := modules.ResolveSSOUser(tCtx, mnemonic, expUserID, "")
+		assert.NotNil(t, ssoErr, "expected ResolveSSOUser to reject expired user %s/%s", mnemonic, expUserID)
+	} else {
+		volVerifyNegativeAuthUsers(t, baseURL, mnemonic, domicile, domain, tenantSince)
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -1138,8 +1897,12 @@ func TestVolumes_FINRBank(t *testing.T) {
 	volEnsureTenantAndCoreUsers(t, rng, mnemonic, "Selvam Retail Bank Ltd", "SelvamBank", domicile, "finrbank", tenantSince)
 	baseURL, stopServer := startVolTestServer(t)
 	defer stopServer()
+	adminURL, stopAdmin := startVolAdminTestServer(t)
+	defer stopAdmin()
+	adminHC := newVolAdminHTTPClient(t, adminURL, mnemonic)
+	adminHC.login(t, mnemonic, volPasswordFor(mnemonic))
 	hc := newVolHTTPClient(t, baseURL, mnemonic)
-	hc.login(t, mnemonic, volPasswordFor(mnemonic))
+	hc.login(t, mnemonic+"s", volPasswordFor(mnemonic+"s"))
 
 	// 2. Provision Hierarchical ScopeGroups (INDIA -> Zones -> States -> Branches)
 	scopes := []volScopeNodeSpec{
@@ -1175,9 +1938,34 @@ func TestVolumes_FINRBank(t *testing.T) {
 		{Role: "FINANCE_ANALYST", ScopeCode: "SOUTH", ScopeMode: "OPS", States: "TN", Branches: "CHN01", Since: now.AddDate(-2, 0, 0), Till: volDatePtr(now.Year()+1, 12, 31)},
 	})
 
-	volProvisionScopesAndUsers(t, hc, scopes, []volUserSpec{
-		execUser, multiUser, stitchUser, histUser, dualModeUser, localUser,
-	}, tenantSince)
+	coreUsers := volCoreUserSpecs(mnemonic, "INDIA", "TN,KA,KL,AP,MH,GJ,DL,WB", "CHN01,BLR01,KOC01,VIZ01,MUM01,AMD01,DEL01,KOL01", "", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER"})
+	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 200, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "BRANCH_OFFICER", "AUDITOR"}, 24)
+	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, cohortUsers...)
+
+	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
+		[]volUserGroupSpec{
+			{Code: "RETAIL_OPS", Name: "Retail Banking Operations", Description: "Handles savings, checking, and term deposit servicing requests.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "BRANCH_DESK", Name: "Branch Service Desk", Description: "Front-office branch escalations, nominee changes, and account reactivations.", Strategy: coremodel.GroupStrategySelfAssign},
+			{Code: "KYC_COMPLIANCE", Name: "KYC & AML Compliance", Description: "Verifies customer identity updates, PAN/KYC renewals, and AML alerts.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "TREASURY_OPS", Name: "Payments & Treasury Ops", Description: "Investigates wire delays, fee disputes, and term deposit pre-closures.", Strategy: coremodel.GroupStrategySelfAssign},
+		},
+		[]volCategorySpec{
+			{Code: "ACCOUNTS", Name: "Deposits & Accounts", Description: "Account lifecycle and maintenance", SubCategories: []volSubCatSpec{
+				{Code: "ACCT_OPENING", Name: "Account Opening", Description: "New retail or business account onboarding"},
+				{Code: "DORMANT_REACTIVATION", Name: "Dormant Reactivation", Description: "Reactivating dormant deposit accounts"},
+			}},
+			{Code: "KYC_COMP", Name: "KYC & Compliance", Description: "Regulatory KYC and AML operations", SubCategories: []volSubCatSpec{
+				{Code: "KYC_UPDATE", Name: "KYC Refresh", Description: "Periodic customer identity verification"},
+				{Code: "AML_REVIEW", Name: "AML Alert Review", Description: "Compliance review of flagged transactions"},
+			}},
+			{Code: "PAYMENTS", Name: "Payments & Transfers", Description: "Funds transfer and fee resolution", SubCategories: []volSubCatSpec{
+				{Code: "WIRE_DELAY", Name: "Transfer Delay", Description: "Delayed NEFT/RTGS/wire settlement"},
+				{Code: "FEE_DISPUTE", Name: "Fee Dispute", Description: "Reversal request for maintenance or penalty fees"},
+			}},
+		},
+	)
 
 	// 4. Start Background OLAP Drainer
 	stopDrain := startBackgroundOLAPDrainer(t, "finrbankmodel")
@@ -1294,15 +2082,21 @@ func TestVolumes_FINRBank(t *testing.T) {
 
 	stopDrain()
 
-	// 6. Verify OLAP Entitlements
+	// 6. Verify OLAP Entitlements (Business Staff + Concurrent Multi-Role User)
+	code, raw := hc.execOLAPTool(t, "accounts_analysis", map[string]any{"group_by": []string{"status"}}, "2024", "INDIA", "MANAGER")
+	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %ss INDIA 2024: %s", mnemonic, string(raw))
+
 	multiClient := newVolHTTPClient(t, baseURL, mnemonic)
 	multiClient.login(t, multiUser.UserID, multiUser.Password)
 
-	code, raw := multiClient.execOLAPTool(t, "accounts_analysis", map[string]any{"group_by": []string{"status"}}, "2024", "WEST", "FINANCE_ANALYST")
+	code, raw = multiClient.execOLAPTool(t, "accounts_analysis", map[string]any{"group_by": []string{"status"}}, "2024", "WEST", "FINANCE_ANALYST")
 	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %s WEST 2024: %s", multiUser.UserID, string(raw))
 
 	code, _ = multiClient.execOLAPTool(t, "accounts_analysis", map[string]any{"group_by": []string{"status"}, "states": "DL"}, "2024", "NORTH", "")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s NORTH/DL 2024", multiUser.UserID)
+
+	// 7. Negative Auth Tests (Expired User & Expired Password)
+	volVerifyNegativeAuthUsers(t, baseURL, mnemonic, domicile, domain, tenantSince)
 }
 
 // -----------------------------------------------------------------------------
@@ -1325,8 +2119,12 @@ func TestVolumes_HCProvider(t *testing.T) {
 	volEnsureTenantAndCoreUsers(t, rng, mnemonic, "Nalam Health Systems US", "NalamCare", domicile, "hcprovider", tenantSince)
 	baseURL, stopServer := startVolTestServer(t)
 	defer stopServer()
+	adminURL, stopAdmin := startVolAdminTestServer(t)
+	defer stopAdmin()
+	adminHC := newVolAdminHTTPClient(t, adminURL, mnemonic)
+	adminHC.login(t, mnemonic, volPasswordFor(mnemonic))
 	hc := newVolHTTPClient(t, baseURL, mnemonic)
-	hc.login(t, mnemonic, volPasswordFor(mnemonic))
+	hc.login(t, mnemonic+"s", volPasswordFor(mnemonic+"s"))
 
 	// 2. Provision Hierarchical ScopeGroups (US -> Divisions -> States -> Facilities)
 	scopes := []volScopeNodeSpec{
@@ -1361,9 +2159,34 @@ func TestVolumes_HCProvider(t *testing.T) {
 		{Role: "FINANCE_ANALYST", ScopeCode: "WEST", ScopeMode: "OPS", States: "CA", Facilities: "FAC-CA1", Since: now.AddDate(-2, 0, 0), Till: volDatePtr(now.Year()+1, 12, 31)},
 	})
 
-	volProvisionScopesAndUsers(t, hc, scopes, []volUserSpec{
-		execUser, multiUser, stitchUser, histUser, dualModeUser, localUser,
-	}, tenantSince)
+	coreUsers := volCoreUserSpecs(mnemonic, "US", "NY,NJ,PA,CA,WA,TX,FL", "", "FAC-NY1,FAC-NJ1,FAC-CA1,FAC-TX1,FAC-FL1", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "WARD_SUPERVISOR"})
+	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 300, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "WARD_SUPERVISOR", "CLINICAL_LEAD", "AUDITOR"}, 24)
+	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, cohortUsers...)
+
+	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
+		[]volUserGroupSpec{
+			{Code: "PATIENT_ACCESS", Name: "Patient Access & Scheduling", Description: "Coordinates patient registration, referrals, and OPD/telehealth scheduling.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "REV_CYCLE", Name: "Revenue Cycle & Billing", Description: "Manages encounter charge audits, payer denials, and patient statements.", Strategy: coremodel.GroupStrategySelfAssign},
+			{Code: "CLINICAL_OPS", Name: "Clinical Operations Desk", Description: "Handles clinical escalations, lab follow-ups, and care coordination.", Strategy: coremodel.GroupStrategyRandom},
+			{Code: "HIM_RECORDS", Name: "Health Information Management", Description: "Processes medical record releases, coding reviews, and chart corrections.", Strategy: coremodel.GroupStrategySelfAssign},
+		},
+		[]volCategorySpec{
+			{Code: "CLINICAL", Name: "Clinical Operations", Description: "Care delivery and clinical coordination", SubCategories: []volSubCatSpec{
+				{Code: "REFERRAL", Name: "Specialist Referral", Description: "Inter-department specialist referral routing"},
+				{Code: "LAB_FOLLOWUP", Name: "Diagnostic Follow-up", Description: "Critical diagnostic result follow-up"},
+			}},
+			{Code: "REVCYCLE", Name: "Revenue Cycle & Billing", Description: "Encounter billing and payer reconciliation", SubCategories: []volSubCatSpec{
+				{Code: "CHARGE_AUDIT", Name: "Charge Audit", Description: "Encounter charge accuracy and coding review"},
+				{Code: "INSURER_DENIAL", Name: "Payer Denial Follow-up", Description: "Insurer payable denial appeal"},
+			}},
+			{Code: "ACCESS", Name: "Patient Access", Description: "Registration, scheduling, and records", SubCategories: []volSubCatSpec{
+				{Code: "SCHEDULING", Name: "Appointment Scheduling", Description: "OPD/daycare/telehealth slot coordination"},
+				{Code: "RECORDS_REQ", Name: "Medical Records Request", Description: "Patient or external provider chart release"},
+			}},
+		},
+	)
 
 	// 4. Start Background OLAP Drainer
 	stopDrain := startBackgroundOLAPDrainer(t, "hcprovidermodel")
@@ -1478,13 +2301,19 @@ func TestVolumes_HCProvider(t *testing.T) {
 
 	stopDrain()
 
-	// 6. Verify OLAP Entitlements
+	// 6. Verify OLAP Entitlements (Business Staff + Concurrent Multi-Role User)
+	code, raw := hc.execOLAPTool(t, "clinical_revenue_analysis", map[string]any{"group_by": []string{"facility_code"}}, "2024", "US", "MANAGER")
+	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %ss US 2024: %s", mnemonic, string(raw))
+
 	multiClient := newVolHTTPClient(t, baseURL, mnemonic)
 	multiClient.login(t, multiUser.UserID, multiUser.Password)
 
-	code, raw := multiClient.execOLAPTool(t, "clinical_revenue_analysis", map[string]any{"group_by": []string{"facility_code"}}, "2024", "MIDATLANTIC", "MANAGER")
+	code, raw = multiClient.execOLAPTool(t, "clinical_revenue_analysis", map[string]any{"group_by": []string{"facility_code"}}, "2024", "MIDATLANTIC", "MANAGER")
 	assert.Equal(t, http.StatusOK, code, "expected 200 OK for %s MIDATLANTIC 2024: %s", multiUser.UserID, string(raw))
 
 	code, _ = multiClient.execOLAPTool(t, "clinical_revenue_analysis", map[string]any{"group_by": []string{"facility_code"}, "states": "TX"}, "2024", "SOUTH", "")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s SOUTH/TX 2024", multiUser.UserID)
+
+	// 7. Negative Auth Tests (Expired User & Expired Password)
+	volVerifyNegativeAuthUsers(t, baseURL, mnemonic, domicile, domain, tenantSince)
 }

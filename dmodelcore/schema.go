@@ -15,14 +15,22 @@ import (
 func (s *Schema) RegisterTypes(ctx context.Context, types ...reflect.Type) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var err error
 	for _, thisType := range types {
-		err = s.registerTypeLocked(ctx, thisType, nil)
-		if err != nil {
-			break
+		if err := s.registerTypeLocked(ctx, thisType, nil); err != nil {
+			return err
 		}
 	}
-	return err
+	seen := make(map[*Table]bool, len(s.tables))
+	for _, tbl := range s.tables {
+		if tbl == nil || seen[tbl] || len(tbl.SearchParams) == 0 {
+			continue
+		}
+		seen[tbl] = true
+		if err := s.validateSearchParams(tbl); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetTables returns a snapshot slice of all registered TableSchemas.

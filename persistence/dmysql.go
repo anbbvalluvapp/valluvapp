@@ -379,3 +379,28 @@ func (d *MySQLDialect) BuildElapsedSecondsExpr(startExpr, endExpr string) string
 func (d *MySQLDialect) FormatYearMonth(col string) string {
 	return fmt.Sprintf("DATE_FORMAT(%s, '%%Y-%%m')", d.QuoteIdentifier(col))
 }
+
+func (d *MySQLDialect) BuildWidenColumn(table string, prev, curr ColumnSnapshot) []string {
+	stmt := fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s %s", d.QuoteIdentifier(table), d.QuoteIdentifier(curr.Name), curr.SQLType)
+	if curr.Nullable {
+		stmt += " NULL"
+	} else {
+		stmt += " NOT NULL"
+	}
+	if strings.TrimSpace(curr.Default) != "" {
+		stmt += " DEFAULT " + strings.TrimSpace(curr.Default)
+	}
+	return []string{stmt + STATEMENT_TERMINATOR}
+}
+
+func (d *MySQLDialect) BuildDropIndex(table string, indexName string) string {
+	return fmt.Sprintf("DROP INDEX %s ON %s%s", d.QuoteIdentifier(indexName), d.QuoteIdentifier(table), STATEMENT_TERMINATOR)
+}
+
+func (d *MySQLDialect) BuildDropAuditTrigger(schemaName string, tableName string) []string {
+	qSchema := d.QuoteIdentifier(schemaName)
+	return []string{
+		fmt.Sprintf("DROP TRIGGER IF EXISTS %s.%s%s", qSchema, d.QuoteIdentifier(tableName+"_bu_atrg"), STATEMENT_TERMINATOR),
+		fmt.Sprintf("DROP TRIGGER IF EXISTS %s.%s%s", qSchema, d.QuoteIdentifier(tableName+"_bd_atrg"), STATEMENT_TERMINATOR),
+	}
+}

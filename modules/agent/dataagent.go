@@ -103,18 +103,19 @@ func (a *DataAgent) DescribeEntity(ctx context.Context, moduleName string, args 
 // BuildSchema returns complete domain metadata and virtual projections for all tenant-enabled modules.
 func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 	type ColDTO struct {
-		FieldName  string `json:"fieldName"`
-		ColumnName string `json:"columnName"`
-		GoType     string `json:"goType"`
-		Size       int    `json:"size,omitempty"`
-		Min        string `json:"min,omitempty"`
-		Max        string `json:"max,omitempty"`
-		Precision  int    `json:"precision,omitempty"`
-		Scale      int    `json:"scale,omitempty"`
-		Nullable   bool   `json:"nullable"`
-		IsPK       bool   `json:"isPK"`
-		Default    string `json:"default,omitempty"`
-		Comment    string `json:"comment,omitempty"`
+		FieldName   string `json:"fieldName"`
+		ColumnName  string `json:"columnName"`
+		GoType      string `json:"goType"`
+		Temporality string `json:"temporality,omitempty"`
+		Size        int    `json:"size,omitempty"`
+		Min         string `json:"min,omitempty"`
+		Max         string `json:"max,omitempty"`
+		Precision   int    `json:"precision,omitempty"`
+		Scale       int    `json:"scale,omitempty"`
+		Nullable    bool   `json:"nullable"`
+		IsPK        bool   `json:"isPK"`
+		Default     string `json:"default,omitempty"`
+		Comment     string `json:"comment,omitempty"`
 	}
 	type RelDTO struct {
 		FieldName      string `json:"fieldName"`
@@ -130,6 +131,7 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 		Relations     []RelDTO                          `json:"relations"`
 		DisplayFields []string                          `json:"display_fields,omitempty"`
 		DisplayFormat string                            `json:"display_format,omitempty"`
+		SearchParams  []string                          `json:"searchParams,omitempty"`
 		VirtualFields []dmodelcore.ReadOnlyVirtualField `json:"virtualFields,omitempty"`
 		IsDeletable   bool                              `json:"isDeletable"`
 	}
@@ -165,22 +167,34 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 			var cols []ColDTO
 			for _, c := range tbl.Columns {
 				goTypeName := ""
+				temporality := ""
 				if c.GoType != nil {
-					goTypeName = c.GoType.String()
+					base := core.UnwrapType(c.GoType)
+					if base == dmodelcore.TIME_TYPE {
+						temporality = string(c.Temporality)
+					}
+					if base != nil && base.PkgPath() != "" &&
+						base.Kind() != reflect.Struct && base.Kind() != reflect.Slice &&
+						base.Kind() != reflect.Map && base.Kind() != reflect.Array {
+						goTypeName = base.Kind().String()
+					} else {
+						goTypeName = c.GoType.String()
+					}
 				}
 				cols = append(cols, ColDTO{
-					FieldName:  c.FieldName,
-					ColumnName: c.ColumnName,
-					GoType:     goTypeName,
-					Size:       c.Size,
-					Min:        c.Min,
-					Max:        c.Max,
-					Precision:  c.Precision,
-					Scale:      c.Scale,
-					Nullable:   c.Nullable,
-					IsPK:       c.IsPK,
-					Default:    c.Default,
-					Comment:    c.Comment,
+					FieldName:   c.FieldName,
+					ColumnName:  c.ColumnName,
+					GoType:      goTypeName,
+					Temporality: temporality,
+					Size:        c.Size,
+					Min:         c.Min,
+					Max:         c.Max,
+					Precision:   c.Precision,
+					Scale:       c.Scale,
+					Nullable:    c.Nullable,
+					IsPK:        c.IsPK,
+					Default:     c.Default,
+					Comment:     c.Comment,
 				})
 			}
 			var rels []RelDTO
@@ -210,6 +224,7 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 				Relations:     rels,
 				DisplayFields: tbl.DisplayFields,
 				DisplayFormat: tbl.DisplayFormat,
+				SearchParams:  tbl.SearchParams,
 				VirtualFields: tbl.VirtualFields,
 				IsDeletable:   isDeletable,
 			}

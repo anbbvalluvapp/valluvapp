@@ -269,6 +269,59 @@ func GetEnvAsBool(key string, defaultValue bool) bool {
 const PATH_TRAVERSAL_MAX_DEPTH = 5 * 2
 const PATH_TRAVERSAL_DEFAULT_DEPTH = 3 * 2
 
+const (
+	DEFAULT_PASSWORD_VALIDITY_DAYS = 90
+	MAX_PASSWORD_VALIDITY_DAYS     = 90
+
+	AUTH_MODE_LOCAL = "local"
+	AUTH_MODE_OIDC  = "oidc"
+
+	REALM_APP   = "app"
+	REALM_ADMIN = "admin"
+)
+
+// IsTenantAdminUser reports whether userID is the tenant's built-in administrator
+// account (userId == mnemonic, case-insensitive).
+func IsTenantAdminUser(userID, mnemonic string) bool {
+	u := strings.TrimSpace(userID)
+	m := strings.TrimSpace(mnemonic)
+	return u != "" && m != "" && strings.EqualFold(u, m)
+}
+
+type OIDCConfig struct {
+	IssuerURL         string   `json:"issuer_url,omitempty"`
+	InternalIssuerURL string   `json:"internal_issuer_url,omitempty"`
+	ClientID          string   `json:"client_id,omitempty"`
+	ClientSecret      string   `json:"client_secret,omitempty"`
+	ClientSecretEnv   string   `json:"client_secret_env,omitempty"`
+	RedirectURL       string   `json:"redirect_url,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+	UserIDClaim       string   `json:"user_id_claim,omitempty"`
+	Label             string   `json:"label,omitempty"`
+}
+
+func (o *OIDCConfig) ResolveClientSecret() string {
+	if o == nil {
+		return ""
+	}
+	if envName := strings.TrimSpace(o.ClientSecretEnv); envName != "" {
+		if val := strings.TrimSpace(os.Getenv(envName)); val != "" {
+			return val
+		}
+	}
+	return strings.TrimSpace(o.ClientSecret)
+}
+
+func (o *OIDCConfig) ResolveBackchannelIssuer() string {
+	if o == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(o.InternalIssuerURL); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return strings.TrimRight(strings.TrimSpace(o.IssuerURL), "/")
+}
+
 type ModuleConfig struct {
 	Name                  string `json:"name"`
 	Path                  string `json:"path,omitempty"`
@@ -299,6 +352,18 @@ type TenantConfig struct {
 	LongRunningTimeoutSeconds int            `json:"long_running_timeout_seconds,omitempty"`
 	LimitPerFetch             int            `json:"limit_per_fetch,omitempty"`
 	PageSize                  int            `json:"page_size,omitempty"`
+	PasswordValidityDays      int            `json:"password_validity_days,omitempty"`
+	AuthMode                  string         `json:"auth_mode,omitempty"`
+	OIDC                      *OIDCConfig    `json:"oidc,omitempty"`
+}
+
+func (c TenantConfig) GetAuthMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.AuthMode), AUTH_MODE_OIDC) {
+		if c.OIDC != nil && strings.TrimSpace(c.OIDC.IssuerURL) != "" && strings.TrimSpace(c.OIDC.ClientID) != "" {
+			return AUTH_MODE_OIDC
+		}
+	}
+	return AUTH_MODE_LOCAL
 }
 
 func (c TenantConfig) GetOLTPConnectString() string {
@@ -395,6 +460,19 @@ func WithTenantConfig(ctx context.Context, cfg TenantConfig) context.Context {
 
 func GetTenantConfig(ctx context.Context) (TenantConfig, bool) {
 	return GetValue(ctx, TenantConfigKey)
+}
+
+// ResolvePasswordValidityDays returns the effective password validity window in days
+// from the active TenantConfig, defaulting to DEFAULT_PASSWORD_VALIDITY_DAYS (90)
+// and strictly capped at MAX_PASSWORD_VALIDITY_DAYS (90).
+func ResolvePasswordValidityDays(ctx context.Context) int {
+	if cfg, ok := GetTenantConfig(ctx); ok && cfg.PasswordValidityDays > 0 {
+		if cfg.PasswordValidityDays > MAX_PASSWORD_VALIDITY_DAYS {
+			return MAX_PASSWORD_VALIDITY_DAYS
+		}
+		return cfg.PasswordValidityDays
+	}
+	return DEFAULT_PASSWORD_VALIDITY_DAYS
 }
 
 var (
@@ -578,6 +656,178 @@ func CastToBaseValue(target reflect.Type, v any) (reflect.Value, bool) {
 	return reflect.Value{}, false
 }
 
+var timeType = reflect.TypeFor[time.Time]()
+
+// Extract coerces an untyped value (e.g. from JSON maps or projected rows) into T.
+// Supports pointer unwrapping/wrapping (e.g. Extract[*time.Time]), numeric coercions,
+// ISO/date string parsing for time.Time, bool, and string. Returns the zero value of T
+// if val is nil or cannot be converted.
+func Extract[T any](val any) T {
+	var zero T
+	if val == nil {
+		return zero
+	}
+	if direct, ok := val.(T); ok {
+		return direct
+	}
+
+	target := reflect.TypeFor[T]()
+	wantPtr := target.Kind() == reflect.Pointer
+	elemType := target
+	if wantPtr {
+		elemType = target.Elem()
+	}
+
+	rv, ok := extractAs(val, elemType)
+	if !ok {
+		return zero
+	}
+	if wantPtr {
+		ptr := reflect.New(elemType)
+		ptr.Elem().Set(rv)
+		return ptr.Interface().(T)
+	}
+	return rv.Interface().(T)
+}
+
+func extractAs(val any, target reflect.Type) (reflect.Value, bool) {
+	if val == nil || target == nil {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(val)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return reflect.Value{}, false
+		}
+		rv = rv.Elem()
+	}
+	val = rv.Interface()
+
+	if target == timeType {
+		if t, ok := val.(time.Time); ok {
+			if t.IsZero() {
+				return reflect.Value{}, false
+			}
+			return reflect.ValueOf(t), true
+		}
+		if s, ok := val.(string); ok {
+			s = strings.TrimSpace(s)
+			for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.DateOnly, "2006-01-02 15:04:05"} {
+				if parsed, err := time.Parse(layout, s); err == nil {
+					return reflect.ValueOf(parsed), true
+				}
+			}
+		}
+		return reflect.Value{}, false
+	}
+
+	if rv.Type().AssignableTo(target) {
+		return rv, true
+	}
+
+	switch target.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(fmt.Sprint(val)).Convert(target), true
+
+	case reflect.Bool:
+		if s, ok := val.(string); ok {
+			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
+				return reflect.ValueOf(b).Convert(target), true
+			}
+		}
+
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		var u uint64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(v.String()), 10, 64); err == nil {
+				u, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
+				u, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				u, ok = rv.Uint(), true
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				if i := rv.Int(); i >= 0 {
+					u, ok = uint64(i), true
+				}
+			case reflect.Float32, reflect.Float64:
+				if f := rv.Float(); f >= 0 {
+					u, ok = uint64(f), true
+				}
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetUint(u)
+			return out, true
+		}
+
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		var i int64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := v.Int64(); err == nil {
+				i, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				i, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				i, ok = rv.Int(), true
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				i, ok = int64(rv.Uint()), true
+			case reflect.Float32, reflect.Float64:
+				i, ok = int64(rv.Float()), true
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetInt(i)
+			return out, true
+		}
+
+	case reflect.Float32, reflect.Float64:
+		var f float64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := v.Float64(); err == nil {
+				f, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				f, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Float32, reflect.Float64:
+				f, ok = rv.Float(), true
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				f, ok = float64(rv.Int()), true
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				f, ok = float64(rv.Uint()), true
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetFloat(f)
+			return out, true
+		}
+	}
+
+	return reflect.Value{}, false
+}
+
 func GetDatabaseName(connectString string) string {
 	if dialect, err := InferDialectFromDBCS(connectString); err == nil {
 		return dialect
@@ -673,6 +923,10 @@ func VerifyConfig(cfg *TenantConfig) *TenantConfig {
 	if cfg.PageSize <= 0 || cfg.PageSize > 20 {
 		cfg.PageSize = 20
 	}
+	if cfg.PasswordValidityDays <= 0 || cfg.PasswordValidityDays > MAX_PASSWORD_VALIDITY_DAYS {
+		cfg.PasswordValidityDays = DEFAULT_PASSWORD_VALIDITY_DAYS
+	}
+	cfg.AuthMode = cfg.GetAuthMode()
 	if cfg.PathTraversalMaxDepth < PATH_TRAVERSAL_DEFAULT_DEPTH {
 		cfg.PathTraversalMaxDepth = PATH_TRAVERSAL_DEFAULT_DEPTH
 	}

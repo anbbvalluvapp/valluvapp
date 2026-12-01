@@ -44,6 +44,8 @@ web_modules/
 
 # Build and Production outputs
 dist/
+dist-app/
+dist-admin/
 build/
 out/
 .next/

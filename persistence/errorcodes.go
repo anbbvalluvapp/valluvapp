@@ -35,6 +35,7 @@ const (
 	ErrGraphHydrationFail    = "ErrGraphHydrationFail"
 	ErrTooManyPKs            = "ErrTooManyPKs"
 	ErrTenantNotFound        = "ErrTenantNotFound"
+	ErrDeltaUnsafeChange     = "ErrDeltaUnsafeChange"
 )
 
 var errorDefinitions = map[string]core.ErrorDef{
@@ -70,4 +71,5 @@ var errorDefinitions = map[string]core.ErrorDef{
 	ErrGraphHydrationFail:    {HttpStatus: 500, DefaultMessage: "Graph hydration failed for entity"},
 	ErrTooManyPKs:            {HttpStatus: 500, DefaultMessage: "Table has more than one primary key column defined"},
 	ErrTenantNotFound:        {HttpStatus: 500, DefaultMessage: "Tenant not found"},
+	ErrDeltaUnsafeChange:     {HttpStatus: 400, DefaultMessage: "Unsafe non-additive schema evolution rejected"},
 }

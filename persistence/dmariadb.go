@@ -40,9 +40,9 @@ func (d *MariaDBDialect) SQLType(col dmodelcore.Column, isPK bool, isFK bool) st
 		t = t.Elem()
 	}
 
-	// Intercept UUID types for MariaDB 10.7+ native support
+	// Intercept explicit UUID column/type names for MariaDB 10.7+ native support
 	if t.Kind() == reflect.String {
-		if strings.EqualFold(col.ColumnName, "uuid") || strings.EqualFold(t.Name(), "UUID") || col.Size == 36 {
+		if strings.EqualFold(col.ColumnName, "uuid") || strings.EqualFold(t.Name(), "UUID") {
 			return "UUID"
 		}
 	} else if t.Kind() == reflect.Array {

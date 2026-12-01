@@ -29,6 +29,14 @@ func initializeContextMiddleware(c *gin.Context) {
 }
 
 func validateIdentityMiddleware(c *gin.Context) {
+	validateTokenForRealm(c, "auth_token", "/api/"+c.Param(core.MNEMONIC), core.REALM_APP)
+}
+
+func validateAdminIdentityMiddleware(c *gin.Context) {
+	validateTokenForRealm(c, adminCookieName, "/api/"+c.Param(core.MNEMONIC)+"/admin", core.REALM_ADMIN)
+}
+
+func validateTokenForRealm(c *gin.Context, cookieName, cookiePath, expectedRealm string) {
 	// Extract Locale from "Accept-Language" or "X-Locale".
 	locale := c.GetHeader("X-Locale")
 	if locale == "" {
@@ -38,8 +46,7 @@ func validateIdentityMiddleware(c *gin.Context) {
 		}
 	}
 
-	// Extract identity from the auth_token cookie
-	tokenStr, err := c.Cookie("auth_token")
+	tokenStr, err := c.Cookie(cookieName)
 	if err != nil || tokenStr == "" {
 		c.JSON(http.StatusUnauthorized, asErrorH("Authentication required"))
 		c.Abort()
@@ -49,9 +56,8 @@ func validateIdentityMiddleware(c *gin.Context) {
 	claims, err := common.ValidateToken(c.Request.Context(), tokenStr)
 	mnemonicParam := c.Param(core.MNEMONIC)
 	if err != nil || claims == nil {
-
 		if mnemonicParam != "" {
-			c.SetCookie("auth_token", "", -1, "/api/"+mnemonicParam, "", true, true)
+			setScopedCookie(c, cookieName, "", -1, cookiePath)
 		}
 		c.JSON(http.StatusUnauthorized, asErrorH("Session expired or invalid"))
 		c.Abort()
@@ -60,6 +66,27 @@ func validateIdentityMiddleware(c *gin.Context) {
 
 	if claims.Mnemonic == "" || claims.Mnemonic != mnemonicParam || claims.UserId == "" {
 		c.JSON(http.StatusUnauthorized, asErrorH("Authorization details missing/incorrect"))
+		c.Abort()
+		return
+	}
+
+	effectiveRealm := claims.Realm
+	if effectiveRealm == "" {
+		effectiveRealm = core.REALM_APP
+	}
+	if effectiveRealm != expectedRealm {
+		c.JSON(http.StatusForbidden, asErrorH("Token realm is not permitted for this service"))
+		c.Abort()
+		return
+	}
+	isAdmin := core.IsTenantAdminUser(claims.UserId, claims.Mnemonic)
+	if expectedRealm == core.REALM_ADMIN && !isAdmin {
+		c.JSON(http.StatusForbidden, asErrorH("Administrator access required"))
+		c.Abort()
+		return
+	}
+	if expectedRealm == core.REALM_APP && isAdmin {
+		c.JSON(http.StatusForbidden, asErrorH("Tenant administrator must use /:mnemonic/theadmin/"))
 		c.Abort()
 		return
 	}

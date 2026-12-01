@@ -126,6 +126,11 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 				if t, ok := jv["type"].(string); ok {
 					jn.EntityType = t
 				}
+				if jt, ok := jv["join_type"].(string); ok {
+					jn.JoinType = strings.ToUpper(strings.TrimSpace(jt))
+				} else if jt, ok := jv["joinType"].(string); ok {
+					jn.JoinType = strings.ToUpper(strings.TrimSpace(jt))
+				}
 				if on, ok := jv["on"].(map[string]any); ok {
 					if l, ok := on["left"].(string); ok {
 						jn.LeftField = l
@@ -712,6 +717,15 @@ func (e *RepositoryEngine) compileSearchCountSQL(sq *SearchQuerySpec) (string, [
 
 func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []string, whereClause string, args []any, err error) {
 	visited := make(map[string]bool)
+	inlinedJoinWhere := make(map[string]bool)
+
+	joinKeywordFor := func(jt string) string {
+		if strings.EqualFold(strings.TrimSpace(jt), "LEFT") || strings.EqualFold(strings.TrimSpace(jt), "LEFT OUTER") {
+			return "LEFT JOIN"
+		}
+		return "JOIN"
+	}
+
 	var buildJoins func(alias string) error
 	buildJoins = func(alias string) error {
 		node := sq.Entities[alias]
@@ -752,6 +766,24 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 						break
 					}
 				}
+			}
+
+			joinKw := joinKeywordFor(jn.JoinType)
+			isLeftJoin := joinKw == "LEFT JOIN"
+			appendLeftWhereToOn := func(onExpr string) (string, error) {
+				if !isLeftJoin || targetNode.Where == nil {
+					return onExpr, nil
+				}
+				wSQL, wArgs, perr := e.compilePredicate(sq, targetNode.Where, jn.Alias, &args)
+				if perr != nil {
+					return "", core.AsErr(ErrPredicateCompileFail, fmt.Sprintf("failed to compile LEFT JOIN predicate for %s: %v", jn.Alias, perr), nil)
+				}
+				if wSQL != "" {
+					args = append(args, wArgs...)
+					inlinedJoinWhere[jn.Alias] = true
+					return fmt.Sprintf("%s AND (%s)", onExpr, wSQL), nil
+				}
+				return onExpr, nil
 			}
 
 			if relation != nil && relation.RelType == dmodelcore.ManyToMany {
@@ -797,20 +829,29 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 						e.dialect.QuoteIdentifier(dmodelcore.GetTenantColName()),
 					)
 				}
-				joins = append(joins, fmt.Sprintf("JOIN %s AS %s ON %s",
+				joins = append(joins, fmt.Sprintf("%s %s AS %s ON %s",
+					joinKw,
 					bridgeTable,
 					e.dialect.QuoteIdentifier(bridgeAlias),
 					bridgeOn,
 				))
 
 				// Step 2: bridge.e2_fk = e2.pk
-				joins = append(joins, fmt.Sprintf("JOIN %s AS %s ON %s.%s = %s.%s",
-					targetTable.FullTableName(),
-					e.dialect.QuoteIdentifier(jn.Alias),
+				step2On := fmt.Sprintf("%s.%s = %s.%s",
 					e.dialect.QuoteIdentifier(bridgeAlias),
 					e.dialect.QuoteIdentifier(targetFK),
 					e.dialect.QuoteIdentifier(jn.Alias),
 					e.dialect.QuoteIdentifier(targetPK),
+				)
+				step2On, jerr := appendLeftWhereToOn(step2On)
+				if jerr != nil {
+					return jerr
+				}
+				joins = append(joins, fmt.Sprintf("%s %s AS %s ON %s",
+					joinKw,
+					targetTable.FullTableName(),
+					e.dialect.QuoteIdentifier(jn.Alias),
+					step2On,
 				))
 			} else if relation != nil && relation.RelType == dmodelcore.LinkedTo {
 				sourcePK := dmodelcore.ToSnakeCase(core.ID_ATTR_NAME)
@@ -830,9 +871,7 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 						}
 					}
 				}
-				joins = append(joins, fmt.Sprintf("JOIN %s AS %s ON %s.%s = %s.%s AND %s.%s = '%s' AND %s.%s = %d",
-					targetTable.FullTableName(),
-					e.dialect.QuoteIdentifier(jn.Alias),
+				linkedOn := fmt.Sprintf("%s.%s = %s.%s AND %s.%s = '%s' AND %s.%s = %d",
 					e.dialect.QuoteIdentifier(alias),
 					e.dialect.QuoteIdentifier(sourcePK),
 					e.dialect.QuoteIdentifier(jn.Alias),
@@ -843,6 +882,16 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 					e.dialect.QuoteIdentifier(jn.Alias),
 					e.dialect.QuoteIdentifier(targetVer),
 					sourceVersion,
+				)
+				linkedOn, jerr := appendLeftWhereToOn(linkedOn)
+				if jerr != nil {
+					return jerr
+				}
+				joins = append(joins, fmt.Sprintf("%s %s AS %s ON %s",
+					joinKw,
+					targetTable.FullTableName(),
+					e.dialect.QuoteIdentifier(jn.Alias),
+					linkedOn,
 				))
 			} else {
 				// Standard BelongsTo / HasMany join
@@ -850,13 +899,21 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 				if jerr != nil {
 					return jerr
 				}
-				joins = append(joins, fmt.Sprintf("JOIN %s AS %s ON %s.%s = %s.%s",
-					targetTable.FullTableName(),
-					e.dialect.QuoteIdentifier(jn.Alias),
+				stdOn := fmt.Sprintf("%s.%s = %s.%s",
 					e.dialect.QuoteIdentifier(alias),
 					e.dialect.QuoteIdentifier(leftCol),
 					e.dialect.QuoteIdentifier(jn.Alias),
 					e.dialect.QuoteIdentifier(rightCol),
+				)
+				stdOn, jerr = appendLeftWhereToOn(stdOn)
+				if jerr != nil {
+					return jerr
+				}
+				joins = append(joins, fmt.Sprintf("%s %s AS %s ON %s",
+					joinKw,
+					targetTable.FullTableName(),
+					e.dialect.QuoteIdentifier(jn.Alias),
+					stdOn,
 				))
 			}
 
@@ -873,6 +930,9 @@ func (e *RepositoryEngine) compileJoinsAndWhere(sq *SearchQuerySpec) (joins []st
 
 	var whereClauses []string
 	for alias, node := range sq.Entities {
+		if inlinedJoinWhere[alias] {
+			continue
+		}
 		if node.Where != nil {
 			whereSQL, whereArgs, perr := e.compilePredicate(sq, node.Where, alias, &args)
 			if perr != nil {

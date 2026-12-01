@@ -5,9 +5,11 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
+    "dev": "vite --config theapp/vite.config.js",
+    "dev:admin": "vite --config theadmin/vite.config.js",
+    "build": "vite build --config theapp/vite.config.js",
+    "build:admin": "vite build --config theadmin/vite.config.js",
+    "preview": "vite preview --config theapp/vite.config.js"
   },
   "dependencies": {
     "react": "^18.3.1",

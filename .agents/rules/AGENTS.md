@@ -49,11 +49,11 @@ This file provides the mandatory execution rules, architectural context, and eng
     ├── persistence/  Dialect-agnostic Repository Engine (PostgreSQL/MySQL/MariaDB) with row-level multi-tenancy, soft-deletes, batch hydration, and OLAP E+T/L.
     ├── modules/      Pluggable business modules, generic CRUD/graph pipeline (modules/base/), dual AI agents (modules/agent/), and offline batch engine (modules/batch/).
     ├── thesvcs/      Central REST API Gateway (Gin), sliding HttpOnly JWT auth, and service orchestration.
-    ├── runner/       Administrative & daemon CLI runner (startsvcs, managetenant, translatetodb, runbatch, loadolap, help, version).
+    ├── runner/       Administrative & daemon CLI runner (startsvcs, startadmin, managetenant, translatetodb, runbatch, loadolap, help, version).
     ├── themain/      Entry point for the central server executable (builds to ../runtime/vapps.<os>.<arch>).
     ├── theuserapp/   Lightweight local desktop runner embedding the compiled web UI (builds to ../runtime/vappu.<os>.<arch>).
-    ├── theui/        Adaptive React 18 SPA (JavaScript/JSX, Vite 5) dynamically driven by runtime schema metadata.
-    ├── zexec/        Environment templates (system.env_template), SQL init scripts, and Docker assets (sysdc.yml, dbdc.yml).
+    ├── theui/        Isolated React 18 Vite SPAs sharing one package.json: theapp/ (business UI -> dist-app/) and theadmin/ (admin console -> dist-admin/), zero shared React code.
+    ├── zexec/        Environment templates (system.env_template), SQL init scripts, and Docker assets (sysdc.yml, oidcdc.yml, dbdc.yml).
     ├── docs/         All architectural and design documentation (only README.md belongs in the repo root).
     ├── setup.sh      Clones sibling shared/ and example/ repositories into <folder>/.
     └── vapp.sh       Unified Unix build and execution script.
@@ -83,6 +83,7 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 - Follow standard Go idioms and match existing repository patterns.
 - **Dependency Injection & State:** Prefer explicit dependency passing over uncoordinated globals; follow `dmodelcore` and `persistence` registry conventions when working with domain models.
 - **Context Propagation:** Pass `context.Context` (carrying tenant and identity awareness via `core`) through all I/O and persistence calls; never store contexts in structs.
+- **Transaction & Hook Boundaries:** Never pass or smuggle `*sql.Tx` via `context.Context` or across package/pipeline boundaries. `Before*` hooks are strictly for validation/normalization and `After*` hooks are strictly for non-transactional post-commit side effects — neither shall ever share a DB transaction with `modules/base` CRUD execution. Multi-row atomic domain operations (e.g., `sr/transfer`, `user_password`) must own a single explicit transaction inside a dedicated module handler intercepted in `Module.Execute`, never inside lifecycle hooks.
 - **Error Handling:** Handle every error explicitly (`if err != nil`), wrap with meaningful context (`fmt.Errorf("...: %w", err)`), and use `errors.Is`/`errors.As` rather than string matching. Never silently discard errors (`_ = err`) or panic in request-handling paths.
 - **Concurrency:** Ensure goroutines have a clear lifecycle bounded by context cancellation or explicit shutdown; never hold locks across I/O or spawn unbounded per-request goroutines.
 - **Logging:** Always use the repository's `logging` package (`slog`-based structured logging); never use `fmt.Println` in production code paths.
@@ -91,6 +92,7 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 ### Model-Driven & API Stability
 - **3-Verb REST Pipeline:** Domain models automatically drive `GET`, `POST` (unified deep-diff upserts for single entities or collections), and `DELETE` (universal soft-delete) via `modules/base/`. Preserve existing response envelopes (`PagedResult`, hydration rules, `X-Session-TTL` headers).
 - **Persistence Conventions:** Respect row-level multi-tenancy, optimistic concurrency control (versioned updates), UTC date normalization, and relationship conventions (`belongs_to`, `has_many`, and `schemaa.a_b` bridge tables).
+- **Non-Destructive Additive DDL Evolution:** Incremental schema migrations (`translatetodb`, default when `-full`/`-drop` are omitted) MUST be strictly additive/expand-only. Never emit `DROP TABLE` or `DROP COLUMN` on live (`<schema>.*`), audit (`<schema>_a_.*`), OLAP spool (`olap.*`), or OLAP target (`<schema>_o_.*`) tables; retain removed objects in `translatedtodb_snapshot.json` (relaxing removed `NOT NULL` columns without default on both live and OLAP tables) and fail fast on new `NOT NULL` columns, `NULL → NOT NULL` tightening, narrowing, incompatible type changes, or dialect changes.
 
 ### Refactoring & Review Targets to Watch For
 - N+1 queries (use `HydrateEntities` batch hydration instead of queries in loops), missing indexes, or unbounded queries without pagination.
@@ -111,7 +113,7 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 ### Refactoring & Review Targets to Watch For
 - Unnecessary re-renders from unstable inline object/function props or missing memoization (`useMemo`/`useCallback`).
 - XSS risks: never render unvalidated or unsanitized user/LLM content via `dangerouslySetInnerHTML`.
-- Breaking shared UI components (`Modal`, grids, form controls, Jeeboombaa chat widgets) without checking all call sites across `theui/src/`.
+- Breaking shared UI components (`Modal`, grids, form controls, Jeeboombaa chat widgets) without checking all call sites across `theui/theapp/src/` (and keeping `theui/theadmin/src/` strictly isolated with zero shared React code).
 
 ---
 

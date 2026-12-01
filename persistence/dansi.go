@@ -374,6 +374,59 @@ func (a *ANSIDialect) BuildCreateIndex(table string, indexName string, cols []st
 	)
 }
 
+func (a *ANSIDialect) BuildAddColumn(table string, col dmodelcore.Column, isFK bool) string {
+	sqlType := a.self.SQLType(col, false, isFK)
+	stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", a.self.QuoteIdentifier(table), a.self.QuoteIdentifier(col.ColumnName), sqlType)
+	if !col.Nullable {
+		stmt += " NOT NULL"
+	}
+	if strings.TrimSpace(col.Default) != "" {
+		stmt += " DEFAULT " + strings.TrimSpace(col.Default)
+	}
+	return stmt + STATEMENT_TERMINATOR
+}
+
+func (a *ANSIDialect) BuildWidenColumn(table string, prev, curr ColumnSnapshot) []string {
+	var stmts []string
+	qTbl := a.self.QuoteIdentifier(table)
+	qCol := a.self.QuoteIdentifier(curr.Name)
+	if !strings.EqualFold(strings.TrimSpace(prev.SQLType), strings.TrimSpace(curr.SQLType)) {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s%s", qTbl, qCol, curr.SQLType, STATEMENT_TERMINATOR))
+	}
+	if !prev.Nullable && curr.Nullable {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP NOT NULL%s", qTbl, qCol, STATEMENT_TERMINATOR))
+	}
+	currDef := strings.TrimSpace(curr.Default)
+	if strings.TrimSpace(prev.Default) != currDef {
+		if currDef == "" {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT%s", qTbl, qCol, STATEMENT_TERMINATOR))
+		} else {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s%s", qTbl, qCol, currDef, STATEMENT_TERMINATOR))
+		}
+	}
+	return stmts
+}
+
+func (a *ANSIDialect) BuildAddConstraint(table string, constraintDef string) string {
+	def := strings.TrimSpace(constraintDef)
+	if def == "" {
+		return ""
+	}
+	return fmt.Sprintf("ALTER TABLE %s ADD %s%s", a.self.QuoteIdentifier(table), def, STATEMENT_TERMINATOR)
+}
+
+func (a *ANSIDialect) BuildDropIndex(table string, indexName string) string {
+	schemaPrefix := ""
+	if idx := strings.IndexByte(table, '.'); idx > 0 {
+		schemaPrefix = a.self.QuoteIdentifier(table[:idx]) + "."
+	}
+	return fmt.Sprintf("DROP INDEX IF EXISTS %s%s%s", schemaPrefix, a.self.QuoteIdentifier(indexName), STATEMENT_TERMINATOR)
+}
+
+func (a *ANSIDialect) BuildDropAuditTrigger(_ string, _ string) []string {
+	return nil
+}
+
 func (a *ANSIDialect) EnhanceInsert(sql string) string {
 	return sql
 }
