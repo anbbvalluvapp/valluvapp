@@ -6,7 +6,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_NAME="anbbvas"
 
 show_help() {
-    echo "Usage: $0 [build|up|down|scale N|all]"
+    echo "Usage: $0 [--tls] [build|up|down|scale N|all]"
+    echo ""
+    echo "Options:"
+    echo "  --tls     Enable E2E TLS 1.3 (+ PQC + mTLS) overlay (zexec/tlsdc.yml)"
+    echo "            Without --tls, the stack runs plain HTTP (default for local dev)"
     echo ""
     echo "Commands:"
     echo "  all       (Default) Sequentially builds images and launches the stack"
@@ -32,7 +36,7 @@ do_build() {
     fi
 
     echo "========================================================"
-    echo "1/3. Building Server Image (valluvapp/thesvcs:latest)..."
+    echo "1/4. Building Server Image (valluvapp/thesvcs:latest)..."
     echo "========================================================"
     docker build \
         -t valluvapp/thesvcs:latest \
@@ -42,7 +46,7 @@ do_build() {
 
     echo ""
     echo "========================================================"
-    echo "2/3. Building UI Image (valluvapp/theui:latest)..."
+    echo "2/4. Building UI Image (valluvapp/theui:latest)..."
     echo "========================================================"
     docker build \
         -t valluvapp/theui:latest \
@@ -51,7 +55,7 @@ do_build() {
 
     echo ""
     echo "========================================================"
-    echo "3/3. Building Admin Console Image (valluvapp/theadmin:latest)..."
+    echo "3/4. Building Admin Console Image (valluvapp/theadmin:latest)..."
     echo "========================================================"
     docker build \
         -t valluvapp/theadmin:latest \
@@ -59,14 +63,48 @@ do_build() {
         "${REPO_ROOT}/theui"
 
     echo ""
+    echo "========================================================"
+    echo "4/4. Building Self-Care UI Image (valluvapp/theself:latest)..."
+    echo "========================================================"
+    docker build \
+        -t valluvapp/theself:latest \
+        -f "${REPO_ROOT}/theui/theself/Dockerfile" \
+        "${REPO_ROOT}/theui"
+
+    echo ""
     echo "All images built successfully."
 }
 
+USE_TLS=false
+if [ "${VAPP_TLS:-}" = "true" ] || [ "${VAPP_TLS:-}" = "1" ]; then
+    USE_TLS=true
+fi
+
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --tls)
+            USE_TLS=true
+            ;;
+        *)
+            ARGS+=("$arg")
+            ;;
+    esac
+done
+if [ ${#ARGS[@]} -gt 0 ]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
+
 COMPOSE_FILES=(-f "${SCRIPT_DIR}/sysdc.yml" -f "${SCRIPT_DIR}/oidcdc.yml")
+if [ "${USE_TLS}" = "true" ]; then
+    COMPOSE_FILES+=(-f "${SCRIPT_DIR}/tlsdc.yml")
+fi
 
 ensure_runtime() {
     RUNTIME_DIR="$(cd "${REPO_ROOT}/.." && pwd)/runtime"
-    mkdir -p "${RUNTIME_DIR}/tenants" "${RUNTIME_DIR}/logs"
+    mkdir -p "${RUNTIME_DIR}/tenants" "${RUNTIME_DIR}/logs" "${RUNTIME_DIR}/certs"
     if [ ! -f "${RUNTIME_DIR}/logging.json" ] && [ -f "${SCRIPT_DIR}/logging.json" ]; then
         cp "${SCRIPT_DIR}/logging.json" "${RUNTIME_DIR}/logging.json"
     fi
@@ -77,18 +115,37 @@ ensure_runtime() {
     fi
 }
 
+ensure_certs() {
+    RUNTIME_DIR="$(cd "${REPO_ROOT}/.." && pwd)/runtime"
+    if [ "${USE_TLS}" = "true" ] && [ ! -s "${RUNTIME_DIR}/certs/local-ca.crt" ]; then
+        echo "TLS enabled and local certificates missing; generating via gencerts.sh..."
+        "${SCRIPT_DIR}/gencerts.sh"
+    fi
+}
+
 do_up() {
     ensure_network
     ensure_runtime
-    echo "Launching containers via sysdc.yml + oidcdc.yml..."
+    ensure_certs
+    echo "Launching containers (${USE_TLS:+TLS=${USE_TLS}})..."
     docker compose -p ${PROJECT_NAME} "${COMPOSE_FILES[@]}" up -d "$@"
     echo ""
-    echo "ValluvApp System running:"
-    echo "  - UI Primary   : http://localhost:9180/ayush/theapp/"
-    echo "  - UI Secondary : http://localhost:9181/ayush/theapp/"
-    echo "  - Kural SSO UI : http://localhost:9180/kural/theapp/"
-    echo "  - Admin Console: http://localhost:9380/ayush/theadmin/"
-    echo "  - Mock OIDC    : http://localhost:8085/default/.well-known/openid-configuration"
+    if [ "${USE_TLS}" = "true" ]; then
+        echo "ValluvApp System running with E2E TLS 1.3 + PQC + mTLS:"
+        echo "  - UI Primary   : https://localhost:9443/<mnemonic>/theapp/"
+        echo "  - UI Secondary : https://localhost:9444/<mnemonic>/theapp/"
+        echo "  - Admin Console: https://localhost:9343/<mnemonic>/theadmin/"
+        echo "  - Self-Care UI : https://localhost:9543/<mnemonic>/theself/"
+        echo "  - Local CA     : ${RUNTIME_DIR}/certs/local-ca.crt"
+        echo "  - Mock OIDC    : http://localhost:8085/default/.well-known/openid-configuration"
+    else
+        echo "ValluvApp System running (plain HTTP):"
+        echo "  - UI Primary   : http://localhost:9180/<mnemonic>/theapp/"
+        echo "  - UI Secondary : http://localhost:9181/<mnemonic>/theapp/"
+        echo "  - Admin Console: http://localhost:9380/<mnemonic>/theadmin/"
+        echo "  - Self-Care UI : http://localhost:9580/<mnemonic>/theself/"
+        echo "  - Mock OIDC    : http://localhost:8085/default/.well-known/openid-configuration"
+    fi
 }
 
 command="${1:-all}"
@@ -108,6 +165,7 @@ case "$command" in
         replicas="${1:-2}"
         ensure_network
         ensure_runtime
+        ensure_certs
         echo "Scaling thesvcs to ${replicas} instances..."
         docker compose -p ${PROJECT_NAME} "${COMPOSE_FILES[@]}" up -d --scale thesvcs="${replicas}"
         ;;

@@ -209,6 +209,38 @@ let inMemorySchema = null;
 let schemaPromise = null;
 
 /**
+ * Clears the cached tenant schema (must be called on login/logout so RBAC changes apply cleanly).
+ */
+export function clearTenantSchemaCache() {
+    inMemorySchema = null;
+    schemaPromise = null;
+}
+
+/**
+ * Checks whether the active user has permission to perform `action` (READ/CREATE/UPDATE/DELETE) on `entityName`.
+ * When RBAC is in audit mode (or before schema loads), tables do not carry `actions` and this defaults to true.
+ */
+export function canEntityAction(entityName, action = 'READ') {
+    if (!inMemorySchema || !entityName) return true;
+    let rbacEnforced = false;
+    for (const key of Object.keys(inMemorySchema)) {
+        if (key.startsWith('_')) continue;
+        if (Array.isArray(inMemorySchema[key]?.actions)) {
+            rbacEnforced = true;
+            break;
+        }
+    }
+    if (!rbacEnforced) return true;
+
+    const tbl = getCachedTableSchema(entityName);
+    if (!tbl || !Array.isArray(tbl.actions)) {
+        return false;
+    }
+    const target = String(action || 'READ').toUpperCase();
+    return tbl.actions.some(a => String(a).toUpperCase() === target);
+}
+
+/**
  * Loads entire tenant schema once into React session memory.
  */
 export async function loadTenantSchema(mnemonic) {
@@ -265,6 +297,39 @@ export function getCachedTableSchema(name) {
         }
     }
     return null;
+}
+
+/**
+ * Resolves a 4-part relation i18n key (`schema.Parent.Rel.Field`) to the target entity's
+ * canonical 3-part key (`targetSchema.TargetType.Field`) via cached schema relation metadata.
+ */
+export function resolveTargetGridI18nKey(i18nKey) {
+    if (!inMemorySchema || !i18nKey || typeof i18nKey !== 'string') return '';
+    const parts = i18nKey.split('.');
+    if (parts.length !== 4) return '';
+    const [schemaName, parentName, relName, fieldName] = parts;
+    if (!parentName || !relName || !fieldName) return '';
+
+    const parentTable =
+        getCachedTableSchema(`${schemaName}model.${parentName}`) ||
+        getCachedTableSchema(parentName);
+    if (!parentTable || !Array.isArray(parentTable.relations)) return '';
+
+    const rel = parentTable.relations.find(
+        r => String(r?.fieldName || '').toLowerCase() === relName.toLowerCase()
+    );
+    if (!rel || !rel.targetTypeName) return '';
+
+    const targetSimple = rel.targetTypeName.includes('.')
+        ? rel.targetTypeName.split('.').pop()
+        : rel.targetTypeName;
+    const targetTable =
+        getCachedTableSchema(rel.targetTypeName) ||
+        getCachedTableSchema(targetSimple);
+    const targetSchema = targetTable?.module || schemaName;
+    if (!targetSchema || !targetSimple) return '';
+
+    return `${targetSchema}.${targetSimple}.${fieldName}`;
 }
 
 /**

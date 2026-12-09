@@ -81,7 +81,7 @@ func (t *Tracker) Diff(ctx context.Context, r *Schema, current any) map[string]a
 }
 
 func (s *Schema) GetTableForName(qualifiedEntityName string) (t *Table, found bool) {
-	// Guard against nil schema receivers (e.g., schema-less modules like olapagent).
+	// Guard against nil schema receivers.
 	if s == nil {
 		return nil, false
 	}

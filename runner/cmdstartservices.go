@@ -16,6 +16,7 @@ type StartServicesCommand struct {
 	recover       bool
 	defaultLocale string
 	isAdmin       bool
+	isSelf        bool
 	fs            *flag.FlagSet
 	requiredFlags []string
 
@@ -38,6 +39,8 @@ func (c *StartServicesCommand) InitFlags() *flag.FlagSet {
 	c.fs.StringVar(&c.mode, "mode", core.GetEnv("VAPP_GIN_MODE", gin.ReleaseMode), fmt.Sprintf("Gin mode %s %s %s", gin.ReleaseMode, gin.DebugMode, gin.TestMode))
 	if c.isAdmin {
 		c.fs.StringVar(&c.port, "port", core.GetEnv("VAPP_ADMIN_PORT", "9480"), "The port for Admin Gin engine to listen on, or via VAPP_ADMIN_PORT env variable, default 9480")
+	} else if c.isSelf {
+		c.fs.StringVar(&c.port, "port", core.GetEnv("VAPP_SELF_PORT", "9680"), "The port for Self-Care Gin engine to listen on, or via VAPP_SELF_PORT env variable, default 9680")
 	} else {
 		c.fs.StringVar(&c.port, "port", core.GetEnv("VAPP_SVCS_PORT", "9280"), "The port for Gin engine to listen on, or via VAPP_SVCS_PORT env variable, default 9280")
 	}
@@ -67,6 +70,8 @@ func (c *StartServicesCommand) Run(ctx core.SystemContext, cfg core.TenantConfig
 	var err error
 	if c.isAdmin {
 		err = thesvcs.RunAdminGinEngine(ctx, cfg, ginCfg)
+	} else if c.isSelf {
+		err = thesvcs.RunSelfGinEngine(ctx, cfg, ginCfg)
 	} else {
 		err = thesvcs.RunGinEngine(ctx, cfg, ginCfg)
 	}
@@ -74,24 +79,4 @@ func (c *StartServicesCommand) Run(ctx core.SystemContext, cfg core.TenantConfig
 		return core.AsErr(core.ErrSystem, err)
 	}
 	return nil
-}
-
-var startServicesCommand Command
-var startAdminCommand Command
-
-func init() {
-	startServicesCommand = &StartServicesCommand{
-		name:        "startsvcs",
-		description: "Start the services for the modules in the configuration",
-	}
-	startServicesCommand.InitFlags()
-	RegisterCommand(startServicesCommand.Name(), startServicesCommand)
-
-	startAdminCommand = &StartServicesCommand{
-		name:        "startadmin",
-		description: "Start the isolated tenant administration control-plane services (core module only)",
-		isAdmin:     true,
-	}
-	startAdminCommand.InitFlags()
-	RegisterCommand(startAdminCommand.Name(), startAdminCommand)
 }

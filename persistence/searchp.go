@@ -3,36 +3,12 @@ package persistence
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"valluvapp/core"
 	"valluvapp/dmodelcore"
-)
-
-type PredicateOp string
-
-const (
-	OpEq          PredicateOp = "eq"
-	OpEqEq        PredicateOp = "=="
-	OpNe          PredicateOp = "ne"
-	OpNeq         PredicateOp = "neq"
-	OpNeqExc      PredicateOp = "!="
-	OpNeqLtGt     PredicateOp = "<>"
-	OpGt          PredicateOp = "gt"
-	OpLte         PredicateOp = "lte"
-	OpGte         PredicateOp = "gte"
-	OpLt          PredicateOp = "lt"
-	OpIn          PredicateOp = "in"
-	OpInSubquery  PredicateOp = "in_subquery"
-	OpExists      PredicateOp = "exists"
-	OpNotExists   PredicateOp = "not_exists"
-	OpEqSubquery  PredicateOp = "eq_subquery"
-	OpIsNull      PredicateOp = "isnull"
-	OpIsNullUS    PredicateOp = "is_null"
-	OpIsNotNull   PredicateOp = "isnotnull"
-	OpIsNotNullUS PredicateOp = "is_not_null"
-	OpLike        PredicateOp = "like"
-	OpIlike       PredicateOp = "ilike"
+	"valluvapp/shared"
 )
 
 type PredicateNode struct {
@@ -82,9 +58,9 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 		Registry:  registry,
 	}
 
-	if cs, ok := spec["case_sensitive"].(bool); ok {
+	if cs, ok := spec[shared.QueryKeyCaseSensitive].(bool); ok {
 		sq.CaseSensitive = cs
-	} else if cs, ok := spec["caseSensitive"].(bool); ok {
+	} else if cs, ok := spec[shared.QueryKeyCaseSensitiveCamel].(bool); ok {
 		sq.CaseSensitive = cs
 	}
 
@@ -92,14 +68,14 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 	parseEntity = func(alias string, nodeVal map[string]any) error {
 		entityNode := &EntityNode{Alias: alias}
 
-		if t, ok := nodeVal["type"].(string); ok {
+		if t, ok := nodeVal[shared.QueryKeyType].(string); ok {
 			entityNode.EntityType = t
 		}
 
 		// Handle typed slice (tests) and interface slice (JSON unmarshaling)
-		if proj, ok := nodeVal["projection"].([]string); ok {
+		if proj, ok := nodeVal[shared.QueryKeyProjection].([]string); ok {
 			entityNode.Projection = proj
-		} else if projRaw, ok := nodeVal["projection"].([]any); ok {
+		} else if projRaw, ok := nodeVal[shared.QueryKeyProjection].([]any); ok {
 			for _, p := range projRaw {
 				if ps, ok := p.(string); ok {
 					entityNode.Projection = append(entityNode.Projection, ps)
@@ -107,7 +83,7 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 			}
 		}
 
-		if where, ok := nodeVal["where"].(map[string]any); ok {
+		if where, ok := nodeVal[shared.QueryKeyWhere].(map[string]any); ok {
 			pred, err := normalizePredicate(registry, where)
 			if err != nil {
 				return core.AsErr(ErrInvalidWhereClause, fmt.Sprintf("invalid where clause for %s", alias), map[string]any{"error": err.Error()})
@@ -115,7 +91,7 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 			entityNode.Where = pred
 		}
 
-		if joins, ok := nodeVal["joins"].(map[string]any); ok {
+		if joins, ok := nodeVal[shared.QueryKeyJoins].(map[string]any); ok {
 			for jAlias, jVal := range joins {
 				jv, ok := jVal.(map[string]any)
 				if !ok {
@@ -123,19 +99,19 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 				}
 
 				jn := &JoinNode{Alias: jAlias}
-				if t, ok := jv["type"].(string); ok {
+				if t, ok := jv[shared.QueryKeyType].(string); ok {
 					jn.EntityType = t
 				}
-				if jt, ok := jv["join_type"].(string); ok {
+				if jt, ok := jv[shared.QueryKeyJoinType].(string); ok {
 					jn.JoinType = strings.ToUpper(strings.TrimSpace(jt))
-				} else if jt, ok := jv["joinType"].(string); ok {
+				} else if jt, ok := jv[shared.QueryKeyJoinTypeCamel].(string); ok {
 					jn.JoinType = strings.ToUpper(strings.TrimSpace(jt))
 				}
-				if on, ok := jv["on"].(map[string]any); ok {
-					if l, ok := on["left"].(string); ok {
+				if on, ok := jv[shared.QueryKeyOn].(map[string]any); ok {
+					if l, ok := on[shared.QueryKeyLeft].(string); ok {
 						jn.LeftField = l
 					}
-					if r, ok := on["right"].(string); ok {
+					if r, ok := on[shared.QueryKeyRight].(string); ok {
 						jn.RightField = r
 					}
 				}
@@ -157,7 +133,7 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 		nodeVal, ok := val.(map[string]any)
 		if !ok {
 			// Skip metadata keys like "root": "someAlias" in subqueries where the value is a string
-			if alias == "root" {
+			if alias == shared.QueryKeyRoot {
 				continue
 			}
 			return nil, core.AsErr(ErrEntitySpecInvalid, fmt.Sprintf("entity spec for %s must be a map", alias))
@@ -170,7 +146,7 @@ func normalizeSearchQuery(registry *dmodelcore.Schema, rootAlias string, spec ma
 }
 
 func normalizePredicate(registry *dmodelcore.Schema, spec map[string]any) (*PredicateNode, error) {
-	if and, ok := spec["and"].([]any); ok {
+	if and, ok := spec[shared.QueryKeyAnd].([]any); ok {
 		var children []*PredicateNode
 		for _, child := range and {
 			cv, ok := child.(map[string]any)
@@ -186,7 +162,7 @@ func normalizePredicate(registry *dmodelcore.Schema, spec map[string]any) (*Pred
 		return &PredicateNode{And: children}, nil
 	}
 
-	if or, ok := spec["or"].([]any); ok {
+	if or, ok := spec[shared.QueryKeyOr].([]any); ok {
 		var children []*PredicateNode
 		for _, child := range or {
 			cv, ok := child.(map[string]any)
@@ -202,19 +178,19 @@ func normalizePredicate(registry *dmodelcore.Schema, spec map[string]any) (*Pred
 		return &PredicateNode{Or: children}, nil
 	}
 
-	field, _ := spec["field"].(string)
-	op, _ := spec["op"].(string)
-	val := spec["value"]
+	field, _ := spec[shared.QueryKeyField].(string)
+	op, _ := spec[shared.QueryKeyOp].(string)
+	val := spec[shared.QueryKeyValue]
 
 	opStr := strings.ToLower(strings.TrimSpace(op))
 	switch opStr {
-	case "neq", "!=", "<>", "not_eq":
+	case string(OpNeq), string(OpNeqExc), string(OpNeqLtGt), "not_eq":
 		opStr = string(OpNe)
-	case "==", "=":
+	case string(OpEqEq), "=":
 		opStr = string(OpEq)
-	case "is_null":
+	case string(OpIsNullUS):
 		opStr = string(OpIsNull)
-	case "is_not_null":
+	case string(OpIsNotNullUS):
 		opStr = string(OpIsNotNull)
 	}
 
@@ -224,9 +200,9 @@ func normalizePredicate(registry *dmodelcore.Schema, spec map[string]any) (*Pred
 		Value: val,
 	}
 
-	if subqSpec, ok := spec["subquery"].(map[string]any); ok {
+	if subqSpec, ok := spec[shared.QueryKeySubquery].(map[string]any); ok {
 		rootAlias := "sq"
-		if ra, ok := subqSpec["root"].(string); ok {
+		if ra, ok := subqSpec[shared.QueryKeyRoot].(string); ok {
 			rootAlias = ra
 		}
 		subq, err := normalizeSearchQuery(registry, rootAlias, subqSpec)
@@ -547,35 +523,167 @@ func resolveJoinColumns(sourceTable, targetTable *dmodelcore.Table, jn *JoinNode
 	return "", "", core.AsErr(ErrFKJoinFail, fmt.Sprintf("could not resolve physical FK join ON condition between entity %s and %s", sourceTable.Type.Name(), targetTable.Type.Name()))
 }
 
+type joinParentMeta struct {
+	parentTable *dmodelcore.Table
+	relation    *dmodelcore.Relation
+}
+
+func canonicalGridGoType(col dmodelcore.Column) string {
+	if col.GoType == nil {
+		return "string"
+	}
+	base := core.UnwrapType(col.GoType)
+	if base == nil {
+		return "string"
+	}
+	if base == dmodelcore.TIME_TYPE {
+		if col.Temporality != "" {
+			return string(col.Temporality)
+		}
+		return string(dmodelcore.Date)
+	}
+	return base.Kind().String()
+}
+
+func canonicalGridI18nKey(parentTable, entityTable *dmodelcore.Table, rel *dmodelcore.Relation, col dmodelcore.Column) string {
+	fieldName := col.FieldName
+	if fieldName == "" {
+		fieldName = dmodelcore.ToPascalCase(col.ColumnName)
+	}
+	if parentTable != nil && rel != nil && rel.FieldName != "" &&
+		(strings.EqualFold(parentTable.TypeName, entityTable.TypeName) || !strings.EqualFold(rel.FieldName, entityTable.TypeName)) {
+		return fmt.Sprintf("%s.%s.%s.%s", parentTable.SchemaName, parentTable.TypeName, rel.FieldName, fieldName)
+	}
+	return fmt.Sprintf("%s.%s.%s", entityTable.SchemaName, entityTable.TypeName, fieldName)
+}
+
+func (e *RepositoryEngine) collectJoinParentMeta(sq *SearchQuerySpec) map[string]joinParentMeta {
+	out := make(map[string]joinParentMeta)
+	visited := make(map[string]bool)
+	var walk func(alias string)
+	walk = func(alias string) {
+		node := sq.Entities[alias]
+		if node == nil {
+			return
+		}
+		sourceTable := e.resolveEntityType(node.EntityType)
+		if sourceTable == nil {
+			return
+		}
+		for _, jn := range node.Joins {
+			if visited[jn.Alias] {
+				continue
+			}
+			visited[jn.Alias] = true
+			targetNode := sq.Entities[jn.Alias]
+			if targetNode != nil {
+				if targetTable := e.resolveEntityType(targetNode.EntityType); targetTable != nil {
+					var rel *dmodelcore.Relation
+					for i := range sourceTable.Relations {
+						if strings.EqualFold(sourceTable.Relations[i].FieldName, jn.Alias) {
+							rel = &sourceTable.Relations[i]
+							break
+						}
+					}
+					if rel == nil {
+						for i := range sourceTable.Relations {
+							if strings.EqualFold(sourceTable.Relations[i].TargetTypeName, targetTable.Type.Name()) {
+								rel = &sourceTable.Relations[i]
+								break
+							}
+						}
+					}
+					out[jn.Alias] = joinParentMeta{
+						parentTable: sourceTable,
+						relation:    rel,
+					}
+				}
+			}
+			walk(jn.Alias)
+		}
+	}
+	walk(sq.RootAlias)
+	return out
+}
+
 // compileSearchSQL builds the dialect SELECT statement, projections, joins, and WHERE clauses.
+func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any, error) {
+	sql, args, _, err := e.compileSearchSQLWithColumns(sq)
+	return sql, args, err
+}
+
+// compileSearchSQLWithColumns builds the dialect SELECT statement and deterministic canonical GridColumn metadata.
 // Fixes:
 // 1. Restricts default projections to root.*; joined entities without explicit projections are omitted from SELECT.
 // 2. Compiles 2-step ManyToMany bridge joins using synthetic table names and foreign keys (e1.pk = m2m.e1_fk AND m2m.e2_fk = e2.pk).
-func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any, error) {
+func (e *RepositoryEngine) compileSearchSQLWithColumns(sq *SearchQuerySpec) (string, []any, []shared.GridColumn, error) {
 	var args []any
 	var projections []string
+	var gridCols []shared.GridColumn
 	var joins []string
 
 	rootNode := sq.Entities[sq.RootAlias]
 	if rootNode == nil {
-		return "", nil, core.AsErr(ErrRootAliasNotFound, fmt.Sprintf("root alias %s not found", sq.RootAlias), nil)
+		return "", nil, nil, core.AsErr(ErrRootAliasNotFound, fmt.Sprintf("root alias %s not found", sq.RootAlias), nil)
 	}
 
 	rootTable := e.resolveEntityType(rootNode.EntityType)
 	if rootTable == nil {
-		return "", nil, core.AsErr(ErrRootEntityResolveFail, fmt.Sprintf("could not resolve root entity type %s", rootNode.EntityType), nil)
+		return "", nil, nil, core.AsErr(ErrRootEntityResolveFail, fmt.Sprintf("could not resolve root entity type %s", rootNode.EntityType), nil)
 	}
 
+	joinMeta := e.collectJoinParentMeta(sq)
+	aliases := make([]string, 0, len(sq.Entities))
+	if _, hasRoot := sq.Entities[sq.RootAlias]; hasRoot {
+		aliases = append(aliases, sq.RootAlias)
+	}
+	otherAliases := make([]string, 0, len(sq.Entities))
+	for alias := range sq.Entities {
+		if alias != sq.RootAlias {
+			otherAliases = append(otherAliases, alias)
+		}
+	}
+	sort.Strings(otherAliases)
+	aliases = append(aliases, otherAliases...)
+
+	joinTargetCounts := make(map[string]int)
+	for _, alias := range aliases {
+		if alias == sq.RootAlias {
+			continue
+		}
+		node := sq.Entities[alias]
+		if node == nil || len(node.Projection) == 0 || (len(node.Projection) == 1 && node.Projection[0] == "*") {
+			continue
+		}
+		if entityTable := e.resolveEntityType(node.EntityType); entityTable != nil {
+			eName := entityTable.Type.Name()
+			if eName == "" {
+				eName = node.EntityType
+			}
+			joinTargetCounts[strings.ToLower(eName)]++
+		}
+	}
+	usedOutFields := make(map[string]bool)
+
 	// 1. Compile Projections
-	for alias, node := range sq.Entities {
+	for _, alias := range aliases {
+		node := sq.Entities[alias]
 		entityTable := e.resolveEntityType(node.EntityType)
 		if entityTable == nil {
-			return "", nil, core.AsErr(ErrTableResolveFail, fmt.Sprintf("could not resolve entity type %s for alias %s", node.EntityType, alias), nil)
+			return "", nil, nil, core.AsErr(ErrTableResolveFail, fmt.Sprintf("could not resolve entity type %s for alias %s", node.EntityType, alias), nil)
 		}
 
 		if alias == sq.RootAlias {
 			if len(node.Projection) == 0 || (len(node.Projection) == 1 && node.Projection[0] == "*") {
 				projections = append(projections, fmt.Sprintf("%s.*", e.dialect.QuoteIdentifier(alias)))
+				for _, col := range entityTable.Columns {
+					usedOutFields[strings.ToLower(col.ColumnName)] = true
+					gridCols = append(gridCols, shared.GridColumn{
+						Field:   col.ColumnName,
+						I18nKey: canonicalGridI18nKey(nil, entityTable, nil, col),
+						GoType:  canonicalGridGoType(col),
+					})
+				}
 			} else {
 				var pkCol *dmodelcore.Column
 				for i := range entityTable.Columns {
@@ -586,20 +694,27 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 				}
 				hasPK := false
 				rootProjections := make([]string, 0, len(node.Projection)+1)
+				rootGridCols := make([]shared.GridColumn, 0, len(node.Projection)+1)
 				for _, fieldName := range node.Projection {
 					col, found := entityTable.GetColumn(fieldName, "")
 					if !found {
 						col, found = entityTable.GetColumn("", core.ToSnakeCase(fieldName))
 					}
 					if !found {
-						return "", nil, core.AsErr(ErrFieldNotFound, fmt.Sprintf("field %s not found in entity %s", fieldName, alias), nil)
+						return "", nil, nil, core.AsErr(ErrFieldNotFound, fmt.Sprintf("field %s not found in entity %s", fieldName, alias), nil)
 					}
 					if col.IsPK {
 						hasPK = true
 					}
 					projCol := e.dialect.QuoteIdentifier(col.ColumnName)
 					projAlias := e.dialect.QuoteIdentifier(fieldName)
+					usedOutFields[strings.ToLower(fieldName)] = true
 					rootProjections = append(rootProjections, fmt.Sprintf("%s.%s AS %s", e.dialect.QuoteIdentifier(alias), projCol, projAlias))
+					rootGridCols = append(rootGridCols, shared.GridColumn{
+						Field:   fieldName,
+						I18nKey: canonicalGridI18nKey(nil, entityTable, nil, col),
+						GoType:  canonicalGridGoType(col),
+					})
 				}
 				if !sq.IsSubquery && !hasPK && pkCol != nil {
 					pkAlias := pkCol.FieldName
@@ -611,18 +726,43 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 						e.dialect.QuoteIdentifier(pkCol.ColumnName),
 						e.dialect.QuoteIdentifier(pkAlias),
 					)
+					usedOutFields[strings.ToLower(pkAlias)] = true
 					rootProjections = append([]string{pkExpr}, rootProjections...)
+					pkGrid := shared.GridColumn{
+						Field:   pkAlias,
+						I18nKey: canonicalGridI18nKey(nil, entityTable, nil, *pkCol),
+						GoType:  canonicalGridGoType(*pkCol),
+					}
+					rootGridCols = append([]shared.GridColumn{pkGrid}, rootGridCols...)
 				}
 				projections = append(rootProjections, projections...)
+				gridCols = append(rootGridCols, gridCols...)
 			}
 		} else {
+			jm := joinMeta[alias]
 			// Joined entities: project ONLY if explicitly requested
 			if len(node.Projection) == 1 && node.Projection[0] == "*" {
 				projections = append(projections, fmt.Sprintf("%s.*", e.dialect.QuoteIdentifier(alias)))
+				for _, col := range entityTable.Columns {
+					usedOutFields[strings.ToLower(col.ColumnName)] = true
+					gridCols = append(gridCols, shared.GridColumn{
+						Field:   col.ColumnName,
+						I18nKey: canonicalGridI18nKey(jm.parentTable, entityTable, jm.relation, col),
+						GoType:  canonicalGridGoType(col),
+					})
+				}
 			} else if len(node.Projection) > 0 {
 				for _, fieldName := range node.Projection {
 					if fieldName == "*" {
 						projections = append(projections, fmt.Sprintf("%s.*", e.dialect.QuoteIdentifier(alias)))
+						for _, col := range entityTable.Columns {
+							usedOutFields[strings.ToLower(col.ColumnName)] = true
+							gridCols = append(gridCols, shared.GridColumn{
+								Field:   col.ColumnName,
+								I18nKey: canonicalGridI18nKey(jm.parentTable, entityTable, jm.relation, col),
+								GoType:  canonicalGridGoType(col),
+							})
+						}
 						continue
 					}
 					col, found := entityTable.GetColumn(fieldName, "")
@@ -630,15 +770,34 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 						col, found = entityTable.GetColumn("", core.ToSnakeCase(fieldName))
 					}
 					if !found {
-						return "", nil, core.AsErr(ErrFieldNotFound, fmt.Sprintf("field %s not found in entity %s", fieldName, alias), nil)
+						return "", nil, nil, core.AsErr(ErrFieldNotFound, fmt.Sprintf("field %s not found in entity %s", fieldName, alias), nil)
 					}
 					projCol := e.dialect.QuoteIdentifier(col.ColumnName)
 					entityName := entityTable.Type.Name()
 					if entityName == "" {
 						entityName = node.EntityType
 					}
-					projAlias := e.dialect.QuoteIdentifier(fmt.Sprintf("%s_%s", entityName, fieldName))
+					outField := fmt.Sprintf("%s_%s", entityName, fieldName)
+					if joinTargetCounts[strings.ToLower(entityName)] > 1 || usedOutFields[strings.ToLower(outField)] {
+						if jm.relation != nil && jm.relation.FieldName != "" {
+							candidate := fmt.Sprintf("%s_%s", jm.relation.FieldName, fieldName)
+							if !usedOutFields[strings.ToLower(candidate)] {
+								outField = candidate
+							} else {
+								outField = fmt.Sprintf("%s_%s", alias, fieldName)
+							}
+						} else {
+							outField = fmt.Sprintf("%s_%s", alias, fieldName)
+						}
+					}
+					usedOutFields[strings.ToLower(outField)] = true
+					projAlias := e.dialect.QuoteIdentifier(outField)
 					projections = append(projections, fmt.Sprintf("%s.%s AS %s", e.dialect.QuoteIdentifier(alias), projCol, projAlias))
+					gridCols = append(gridCols, shared.GridColumn{
+						Field:   outField,
+						I18nKey: canonicalGridI18nKey(jm.parentTable, entityTable, jm.relation, col),
+						GoType:  canonicalGridGoType(col),
+					})
 				}
 			}
 			// Non-root joins without explicit projections are excluded from SELECT clause
@@ -647,12 +806,19 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 
 	if len(projections) == 0 {
 		projections = append(projections, fmt.Sprintf("%s.*", e.dialect.QuoteIdentifier(sq.RootAlias)))
+		for _, col := range rootTable.Columns {
+			gridCols = append(gridCols, shared.GridColumn{
+				Field:   col.ColumnName,
+				I18nKey: canonicalGridI18nKey(nil, rootTable, nil, col),
+				GoType:  canonicalGridGoType(col),
+			})
+		}
 	}
 
 	// 2. Compile Joins and Where
 	joins, whereClause, args, err := e.compileJoinsAndWhere(sq)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	// 3. Resolve Order By and Windowing
@@ -661,7 +827,7 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 		if !sq.IsSubquery {
 			ob, err := e.resolveOrderBy(sq, sq.Sort)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 			orderBy = ob
 		}
@@ -676,7 +842,7 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 			sq.Limit,
 			sq.Offset,
 		)
-		return sql, args, nil
+		return sql, args, gridCols, nil
 	}
 
 	sql := e.dialect.BuildSearchSelect(
@@ -686,7 +852,7 @@ func (e *RepositoryEngine) compileSearchSQL(sq *SearchQuerySpec) (string, []any,
 		joins,
 		whereClause,
 	)
-	return sql, args, nil
+	return sql, args, gridCols, nil
 }
 
 func (e *RepositoryEngine) compileSearchCountSQL(sq *SearchQuerySpec) (string, []any, error) {

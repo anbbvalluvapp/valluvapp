@@ -5,11 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"math/big"
 	"os"
 	"path"
-	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"slices"
@@ -53,8 +51,10 @@ var PK_TYPE = reflect.TypeFor[uint64]()
 var NOT_DEACTIVATED_DATE time.Time
 
 var (
-	ToSnakeCase  = shared.ToSnakeCase
-	ToPascalCase = shared.ToPascalCase
+	ToSnakeCase           = shared.ToSnakeCase
+	ToPascalCase          = shared.ToPascalCase
+	FindAndLoadContents   = shared.FindAndLoadContents
+	ExpandEnvWithDefaults = shared.ExpandEnvWithDefaults
 )
 
 var ID_ATTR_SUFFIX = UNDERSCORE_STRING + ToSnakeCase(ID_ATTR_NAME)
@@ -129,7 +129,7 @@ func GetRegisteredTypes(prefix string) map[string]reflect.Type {
 	prefix, filter := asNamespacePrefix(prefix)
 
 	for k, v := range _registry.items {
-		if filter && strings.HasPrefix(k, prefix) {
+		if filter && !strings.HasPrefix(k, prefix) {
 			continue
 		}
 		if v == nil {
@@ -166,7 +166,7 @@ func GetRegisteredObjects(prefix string) map[string]any {
 func GetRegisteredNames() []string {
 	_registry.mu.RLock()
 	defer _registry.mu.RUnlock()
-	keys := make([]string, len(_registry.items))
+	keys := make([]string, 0, len(_registry.items))
 	for k := range _registry.items {
 		keys = append(keys, k)
 	}
@@ -205,38 +205,6 @@ func SplitAndJoinStrings(splitChar, joinChar string, strs ...string) string {
 	return strings.Join(parts, joinChar)
 }
 
-// FindAndLoadLicense scans the startDir and all subfolders for the target file
-func FindAndLoadContents(startDir string, targetFilename string) (contents []byte, pathFound string, err Err) {
-	// WalkDir recursively traverses the directory tree
-	e := filepath.WalkDir(startDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err // Prevent panicking on permission errors
-		}
-
-		// Check if we found the file
-		if !d.IsDir() && d.Name() == targetFilename {
-			pathFound = path
-
-			// Read the file content
-			data, readErr := os.ReadFile(path)
-			if readErr != nil {
-				return readErr
-			}
-			contents = data
-
-			// Return a special error to stop searching immediately once found
-			return filepath.SkipAll
-		}
-		return nil
-	})
-
-	if pathFound == "" {
-		err = AsErr(ErrNotFound, startDir+":"+targetFilename, e)
-	}
-
-	return contents, pathFound, err
-}
-
 // Concatenate prefix and str with a : separator in between
 // if prefix is empty, just reutrn str
 func PrefixString(prefix, str string) string {
@@ -272,13 +240,26 @@ const PATH_TRAVERSAL_DEFAULT_DEPTH = 3 * 2
 const (
 	DEFAULT_PASSWORD_VALIDITY_DAYS = 90
 	MAX_PASSWORD_VALIDITY_DAYS     = 90
+	DEFAULT_LIMIT_PER_FETCH        = 200
+	DEFAULT_PAGE_SIZE              = 20
 
 	AUTH_MODE_LOCAL = "local"
 	AUTH_MODE_OIDC  = "oidc"
 
+	RBAC_MODE_AUDIT   = "audit"
+	RBAC_MODE_ENFORCE = "enforce"
+
 	REALM_APP   = "app"
 	REALM_ADMIN = "admin"
+	REALM_SELF  = "sc"
+
+	ChannelApp      = shared.ChannelApp
+	ChannelAdmin    = shared.ChannelAdmin
+	ChannelSelfCare = shared.ChannelSelfCare
+	ChannelInternal = shared.ChannelInternal
 )
+
+type AuthChannel = shared.AuthChannel
 
 // IsTenantAdminUser reports whether userID is the tenant's built-in administrator
 // account (userId == mnemonic, case-insensitive).
@@ -354,7 +335,111 @@ type TenantConfig struct {
 	PageSize                  int            `json:"page_size,omitempty"`
 	PasswordValidityDays      int            `json:"password_validity_days,omitempty"`
 	AuthMode                  string         `json:"auth_mode,omitempty"`
-	OIDC                      *OIDCConfig    `json:"oidc,omitempty"`
+	RBACMode                  string         `json:"rbac_mode,omitempty"`
+	OIDC                      *OIDCConfig      `json:"oidc,omitempty"`
+	SelfCare                  *SelfCareConfig  `json:"selfcare,omitempty"`
+	RateLimit                 *RateLimitConfig `json:"rate_limit,omitempty"`
+}
+
+// RateLimitConfig allows optional per-tenant overrides of API, per-user, long-running, and auth rate limits.
+// Zero values inherit server-level VAPP_RATE_LIMIT_* defaults.
+type RateLimitConfig struct {
+	Enabled               *bool   `json:"enabled,omitempty"`
+	RequestsPerSecond     float64 `json:"requests_per_second,omitempty"`
+	Burst                 int     `json:"burst,omitempty"`
+	UserRequestsPerSecond float64 `json:"user_requests_per_second,omitempty"`
+	UserBurst             int     `json:"user_burst,omitempty"`
+	LongRunningRPS        float64 `json:"long_running_rps,omitempty"`
+	LongRunningBurst      int     `json:"long_running_burst,omitempty"`
+	LongRunningUserRPS    float64 `json:"long_running_user_rps,omitempty"`
+	LongRunningUserBurst  int     `json:"long_running_user_burst,omitempty"`
+	AuthRPS               float64 `json:"auth_rps,omitempty"`
+	AuthBurst             int     `json:"auth_burst,omitempty"`
+	AuthTenantRPS         float64 `json:"auth_tenant_rps,omitempty"`
+	AuthTenantBurst       int     `json:"auth_tenant_burst,omitempty"`
+}
+
+// SelfCareConfig controls the isolated customer self-care portal (theself / /api/:mnemonic/sc/*).
+type SelfCareConfig struct {
+	Enabled              bool                `json:"enabled"`
+	SelfRegisterEnabled  bool                `json:"self_register_enabled"`
+	AllowMultiplePerRoot bool                `json:"allow_multiple_per_root,omitempty"`
+	RootModule           string              `json:"root_module"`
+	RootEntity           string              `json:"root_entity"`
+	MatchFields          []string            `json:"match_fields,omitempty"`
+	OwnershipM2M         []string            `json:"ownership_m2m,omitempty"`
+	AllowedChildTypes    []string            `json:"allowed_child_types,omitempty"`
+	CatalogChildren      map[string][]string `json:"catalog_children,omitempty"`
+	HiddenEntities       []string            `json:"hidden_entities,omitempty"`
+	HiddenFields         map[string][]string `json:"hidden_fields,omitempty"`
+	ChatEnabled          *bool               `json:"chat_enabled,omitempty"`
+	ChatAllowSRCreate    *bool               `json:"chat_allow_sr_create,omitempty"`
+}
+
+func (s *SelfCareConfig) IsEnabled() bool {
+	return s != nil && s.Enabled && strings.TrimSpace(s.RootModule) != "" && strings.TrimSpace(s.RootEntity) != ""
+}
+
+func (s *SelfCareConfig) IsChatEnabled() bool {
+	if s == nil {
+		return false
+	}
+	if s.ChatEnabled == nil {
+		return true
+	}
+	return *s.ChatEnabled
+}
+
+func (s *SelfCareConfig) IsChatSRCreateAllowed() bool {
+	if s == nil || !s.IsChatEnabled() {
+		return false
+	}
+	if s.ChatAllowSRCreate == nil {
+		return true
+	}
+	return *s.ChatAllowSRCreate
+}
+
+// SelfCareScope binds an authenticated external self-care customer to a single domain root entity.
+type SelfCareScope struct {
+	SelfUserID uint64
+	LoginID    string
+	RootModule string
+	RootEntity string
+	RootID     uint64
+	RootLabel  string
+	Config     SelfCareConfig
+}
+
+var SelfCareScopeKey = TypedContextKey[SelfCareScope]{Name: "selfCareScope"}
+
+func WithSelfCareScope(ctx context.Context, scope SelfCareScope) context.Context {
+	return WithValue(ctx, SelfCareScopeKey, scope)
+}
+
+func GetSelfCareScope(ctx context.Context) (SelfCareScope, bool) {
+	if ctx == nil {
+		return SelfCareScope{}, false
+	}
+	s, ok := GetValue(ctx, SelfCareScopeKey)
+	if !ok || s.SelfUserID == 0 || s.RootID == 0 || strings.TrimSpace(s.RootModule) == "" || strings.TrimSpace(s.RootEntity) == "" {
+		return SelfCareScope{}, false
+	}
+	return s, true
+}
+
+func IsSelfCareContext(ctx context.Context) bool {
+	_, ok := GetSelfCareScope(ctx)
+	return ok
+}
+
+func (c TenantConfig) GetRBACMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.RBACMode)) {
+	case RBAC_MODE_AUDIT:
+		return RBAC_MODE_AUDIT
+	default:
+		return RBAC_MODE_ENFORCE
+	}
 }
 
 func (c TenantConfig) GetAuthMode() string {
@@ -381,6 +466,40 @@ func (c TenantConfig) HasSeparateOLAPDatabase() bool {
 	oltp := c.GetOLTPConnectString()
 	olap := c.GetOLAPConnectString()
 	return olap != "" && olap != oltp
+}
+
+// GetLimitPerFetch returns the tenant's configured fetch limit, or DEFAULT_LIMIT_PER_FETCH.
+func (c TenantConfig) GetLimitPerFetch() int {
+	if c.LimitPerFetch > 0 {
+		return c.LimitPerFetch
+	}
+	return DEFAULT_LIMIT_PER_FETCH
+}
+
+// GetPageSize returns the tenant's configured page size, or DEFAULT_PAGE_SIZE.
+func (c TenantConfig) GetPageSize() int {
+	if c.PageSize > 0 {
+		return c.PageSize
+	}
+	return DEFAULT_PAGE_SIZE
+}
+
+// HasModule reports whether moduleName is permitted for this tenant (either a built-in
+// platform module or explicitly licensed in c.Modules).
+func (c TenantConfig) HasModule(moduleName string) bool {
+	if IsDefaultAllowedModule(moduleName) {
+		return true
+	}
+	trimmed := strings.TrimSpace(moduleName)
+	if trimmed == "" {
+		return false
+	}
+	for _, m := range c.Modules {
+		if strings.EqualFold(strings.TrimSpace(m.Name), trimmed) {
+			return true
+		}
+	}
+	return false
 }
 
 // Context Keys
@@ -475,6 +594,35 @@ func ResolvePasswordValidityDays(ctx context.Context) int {
 	return DEFAULT_PASSWORD_VALIDITY_DAYS
 }
 
+// ResolveLimitPerFetch returns the active tenant's fetch limit from ctx, defaulting to DEFAULT_LIMIT_PER_FETCH.
+func ResolveLimitPerFetch(ctx context.Context) int {
+	if cfg, ok := GetTenantConfig(ctx); ok {
+		return cfg.GetLimitPerFetch()
+	}
+	return DEFAULT_LIMIT_PER_FETCH
+}
+
+// ResolvePageSize returns the active tenant's page size from ctx, defaulting to DEFAULT_PAGE_SIZE.
+func ResolvePageSize(ctx context.Context) int {
+	if cfg, ok := GetTenantConfig(ctx); ok {
+		return cfg.GetPageSize()
+	}
+	return DEFAULT_PAGE_SIZE
+}
+
+// ResolveActor returns the trimmed user ID from ctx, falling back to GetSysUserId() or "system".
+func ResolveActor(ctx context.Context) string {
+	if actor, ok := GetUserId(ctx); ok {
+		if trimmed := strings.TrimSpace(actor); trimmed != "" {
+			return trimmed
+		}
+	}
+	if sysUser := strings.TrimSpace(GetSysUserId()); sysUser != "" {
+		return sysUser
+	}
+	return "system"
+}
+
 var (
 	WithTenantMnemonic = shared.WithTenantMnemonic
 	GetTenantMnemonic  = shared.GetTenantMnemonic
@@ -486,6 +634,8 @@ var (
 	IsCaseSensitive    = shared.IsCaseSensitive
 	WithIncludeDeleted = shared.WithIncludeDeleted
 	IsIncludeDeleted   = shared.IsIncludeDeleted
+	WithAuthChannel    = shared.WithAuthChannel
+	GetAuthChannel     = shared.GetAuthChannel
 	WithIdentity       = shared.WithIdentity
 )
 
@@ -656,8 +806,6 @@ func CastToBaseValue(target reflect.Type, v any) (reflect.Value, bool) {
 	return reflect.Value{}, false
 }
 
-var timeType = reflect.TypeFor[time.Time]()
-
 // Extract coerces an untyped value (e.g. from JSON maps or projected rows) into T.
 // Supports pointer unwrapping/wrapping (e.g. Extract[*time.Time]), numeric coercions,
 // ISO/date string parsing for time.Time, bool, and string. Returns the zero value of T
@@ -688,144 +836,6 @@ func Extract[T any](val any) T {
 		return ptr.Interface().(T)
 	}
 	return rv.Interface().(T)
-}
-
-func extractAs(val any, target reflect.Type) (reflect.Value, bool) {
-	if val == nil || target == nil {
-		return reflect.Value{}, false
-	}
-	rv := reflect.ValueOf(val)
-	for rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return reflect.Value{}, false
-		}
-		rv = rv.Elem()
-	}
-	val = rv.Interface()
-
-	if target == timeType {
-		if t, ok := val.(time.Time); ok {
-			if t.IsZero() {
-				return reflect.Value{}, false
-			}
-			return reflect.ValueOf(t), true
-		}
-		if s, ok := val.(string); ok {
-			s = strings.TrimSpace(s)
-			for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.DateOnly, "2006-01-02 15:04:05"} {
-				if parsed, err := time.Parse(layout, s); err == nil {
-					return reflect.ValueOf(parsed), true
-				}
-			}
-		}
-		return reflect.Value{}, false
-	}
-
-	if rv.Type().AssignableTo(target) {
-		return rv, true
-	}
-
-	switch target.Kind() {
-	case reflect.String:
-		return reflect.ValueOf(fmt.Sprint(val)).Convert(target), true
-
-	case reflect.Bool:
-		if s, ok := val.(string); ok {
-			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
-				return reflect.ValueOf(b).Convert(target), true
-			}
-		}
-
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		var u uint64
-		var ok bool
-		switch v := val.(type) {
-		case json.Number:
-			if parsed, err := strconv.ParseUint(strings.TrimSpace(v.String()), 10, 64); err == nil {
-				u, ok = parsed, true
-			}
-		case string:
-			if parsed, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
-				u, ok = parsed, true
-			}
-		default:
-			switch rv.Kind() {
-			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-				u, ok = rv.Uint(), true
-			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				if i := rv.Int(); i >= 0 {
-					u, ok = uint64(i), true
-				}
-			case reflect.Float32, reflect.Float64:
-				if f := rv.Float(); f >= 0 {
-					u, ok = uint64(f), true
-				}
-			}
-		}
-		if ok {
-			out := reflect.New(target).Elem()
-			out.SetUint(u)
-			return out, true
-		}
-
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		var i int64
-		var ok bool
-		switch v := val.(type) {
-		case json.Number:
-			if parsed, err := v.Int64(); err == nil {
-				i, ok = parsed, true
-			}
-		case string:
-			if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-				i, ok = parsed, true
-			}
-		default:
-			switch rv.Kind() {
-			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				i, ok = rv.Int(), true
-			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-				i, ok = int64(rv.Uint()), true
-			case reflect.Float32, reflect.Float64:
-				i, ok = int64(rv.Float()), true
-			}
-		}
-		if ok {
-			out := reflect.New(target).Elem()
-			out.SetInt(i)
-			return out, true
-		}
-
-	case reflect.Float32, reflect.Float64:
-		var f float64
-		var ok bool
-		switch v := val.(type) {
-		case json.Number:
-			if parsed, err := v.Float64(); err == nil {
-				f, ok = parsed, true
-			}
-		case string:
-			if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-				f, ok = parsed, true
-			}
-		default:
-			switch rv.Kind() {
-			case reflect.Float32, reflect.Float64:
-				f, ok = rv.Float(), true
-			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-				f, ok = float64(rv.Int()), true
-			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-				f, ok = float64(rv.Uint()), true
-			}
-		}
-		if ok {
-			out := reflect.New(target).Elem()
-			out.SetFloat(f)
-			return out, true
-		}
-	}
-
-	return reflect.Value{}, false
 }
 
 func GetDatabaseName(connectString string) string {
@@ -877,8 +887,6 @@ func MaskDBSpec(connectionSpec string) string {
 	}
 	return scheme + userInfo[:colonIdx+1] + "***" + rest[atIdx:]
 }
-
-const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@$%^*_-|"
 
 // GenerateRandomString generates a random string of the specified length.
 // It includes lowercase/uppercase letters, numbers, and the symbols !@$%^*_-|
@@ -1011,24 +1019,4 @@ func GetItemForName[T any](qualifiedName string) (*T, bool, Err) {
 	}
 
 	return nil, false, AsErr(ErrInvalidValue, fmt.Sprintf("%s is not of the type %T", qualifiedName, reflect.TypeFor[T]()))
-}
-
-// ExpandEnvWithDefaults expands $VAR, ${VAR}, ${VAR:-default} (when unset or empty),
-// and ${VAR-default} (when unset) using POSIX parameter-expansion semantics.
-func ExpandEnvWithDefaults(s string) string {
-	return os.Expand(s, func(expr string) string {
-		if name, def, ok := strings.Cut(expr, ":-"); ok {
-			if val, exists := os.LookupEnv(name); exists && val != "" {
-				return val
-			}
-			return ExpandEnvWithDefaults(def)
-		}
-		if name, def, ok := strings.Cut(expr, "-"); ok {
-			if val, exists := os.LookupEnv(name); exists {
-				return val
-			}
-			return ExpandEnvWithDefaults(def)
-		}
-		return os.Getenv(expr)
-	})
 }

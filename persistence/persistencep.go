@@ -19,6 +19,32 @@ type RowScanner interface {
 	Scan(dest ...any) error
 }
 
+func seedRootVisited(table *dmodelcore.Table, entities ...any) map[string]bool {
+	visited := make(map[string]bool)
+	pkCol, hasPK := table.GetColumn(core.ID_ATTR_NAME, "")
+	for _, ent := range entities {
+		if ent == nil {
+			continue
+		}
+		var id uint64
+		if entityType, ok := ent.(core.EntityType); ok {
+			id = entityType.GetId()
+		} else if hasPK && len(pkCol.FieldIndex) > 0 {
+			v := reflect.ValueOf(ent)
+			if v.Kind() == reflect.Pointer {
+				v = v.Elem()
+			}
+			if v.IsValid() && v.Kind() == reflect.Struct {
+				id = v.FieldByIndex(pkCol.FieldIndex).Uint()
+			}
+		}
+		if id > 0 {
+			visited[fmt.Sprintf("%s:%d", table.Type.Name(), id)] = true
+		}
+	}
+	return visited
+}
+
 func setPKValue(entity any, schema *dmodelcore.Schema, id uint64) {
 	var table *dmodelcore.Table
 	if schema != nil {
@@ -50,7 +76,7 @@ func setPKValue(entity any, schema *dmodelcore.Schema, id uint64) {
 	}
 }
 
-func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, engine *RepositoryEngine, entities []any, table *dmodelcore.Table, depth int, visited map[string]bool) error {
+func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, engine *RepositoryEngine, entities []any, table *dmodelcore.Table, depth int, visited map[string]bool, allowRead TableReadGuard) error {
 	if depth <= 0 || table == nil || len(entities) == 0 {
 		return nil
 	}
@@ -61,6 +87,9 @@ func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema
 			return cerr
 		}
 		if targetSchema == nil || targetTable == nil {
+			continue
+		}
+		if allowRead != nil && !(rel.RelType == dmodelcore.BelongsTo && rel.RelatedToType == coremodel.TENANT_TYPE) && !allowRead(targetTable) {
 			continue
 		}
 
@@ -236,7 +265,7 @@ func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema
 			}
 
 			if depth > 1 && len(unvisitedChildren) > 0 {
-				if err := hydrateRelations(ctx, db, schema, engine, unvisitedChildren, targetTable, depth-1, visited); err != nil {
+				if err := hydrateRelations(ctx, db, schema, engine, unvisitedChildren, targetTable, depth-1, visited, allowRead); err != nil {
 					return err
 				}
 			}
@@ -375,7 +404,7 @@ func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema
 			}
 
 			if depth > 1 && len(unvisitedParents) > 0 {
-				if err := hydrateRelations(ctx, db, schema, engine, unvisitedParents, targetTable, depth-1, visited); err != nil {
+				if err := hydrateRelations(ctx, db, schema, engine, unvisitedParents, targetTable, depth-1, visited, allowRead); err != nil {
 					return err
 				}
 			}
@@ -553,7 +582,7 @@ func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema
 			}
 
 			if depth > 1 && len(unvisitedM2MChildren) > 0 {
-				if err := hydrateRelations(ctx, db, schema, engine, unvisitedM2MChildren, targetTable, depth-1, visited); err != nil {
+				if err := hydrateRelations(ctx, db, schema, engine, unvisitedM2MChildren, targetTable, depth-1, visited, allowRead); err != nil {
 					return err
 				}
 			}
@@ -717,7 +746,7 @@ func hydrateRelations(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema
 			}
 
 			if depth > 1 && len(unvisitedChildren) > 0 {
-				if err := hydrateRelations(ctx, db, schema, engine, unvisitedChildren, targetTable, depth-1, visited); err != nil {
+				if err := hydrateRelations(ctx, db, schema, engine, unvisitedChildren, targetTable, depth-1, visited, allowRead); err != nil {
 					return err
 				}
 			}

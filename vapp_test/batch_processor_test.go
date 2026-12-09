@@ -1,4 +1,4 @@
-package batch
+package vapp_test
 
 import (
 	"context"
@@ -12,36 +12,37 @@ import (
 	"valluvapp/core"
 	"valluvapp/dmodels/finrbankmodel"
 	"valluvapp/modules"
+	modbatch "valluvapp/modules/batch"
 	_ "valluvapp/modules/finrbank"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseBatchFilenameAndLicense(t *testing.T) {
-	mod, ent, ok := parseBatchFilename("finrbank-20261114151500.csv")
+func TestBatch_ParseFilenameAndLicense(t *testing.T) {
+	mod, ent, ok := modbatch.ParseBatchFilename("finrbank-20261114151500.csv")
 	assert.True(t, ok)
 	assert.Equal(t, "finrbank", mod)
 	assert.Empty(t, ent)
 
-	mod, ent, ok = parseBatchFilename("finrbank-p-20261114151500.json")
+	mod, ent, ok = modbatch.ParseBatchFilename("finrbank-p-20261114151500.json")
 	assert.True(t, ok)
 	assert.Equal(t, "finrbank", mod)
 	assert.Equal(t, "p", ent)
 
-	_, _, ok = parseBatchFilename("badfilename.csv")
+	_, _, ok = modbatch.ParseBatchFilename("badfilename.csv")
 	assert.False(t, ok)
 
 	cfg := core.TenantConfig{
 		Mnemonic: "selvam",
 		Modules:  []core.ModuleConfig{{Name: "finrbank"}},
 	}
-	assert.True(t, isTenantModuleLicensed(cfg, "finrbank"))
-	assert.True(t, isTenantModuleLicensed(cfg, "core"))
-	assert.False(t, isTenantModuleLicensed(cfg, "hcpayer"))
+	assert.True(t, modbatch.IsTenantModuleLicensed(cfg, "finrbank"))
+	assert.True(t, modbatch.IsTenantModuleLicensed(cfg, "core"))
+	assert.False(t, modbatch.IsTenantModuleLicensed(cfg, "hcpayer"))
 }
 
-func TestStreamCSVAggregates_MultilineAndResumeSkip(t *testing.T) {
+func TestBatch_StreamCSVAggregatesMultilineAndResumeSkip(t *testing.T) {
 	csvContent := `#MODULE,finrbank
 #HDR,p,Id,Mnemonic,PlanName,MinOpeningBalance,MinimumBalance,PreClosable,Cumulative,CreatedBy,CreatedAt,LastUpdatedBy,LastUpdatedAt,Version,TypeName,TypeVersion,TenantId,Active,DeactivatedOn
 #HDR,r,Id,InterestRate,MarginRate,CreatedBy,Version,Active
@@ -61,9 +62,9 @@ c,CIF1001,Alice,Smith,alice@example.com
 	targetMod, cerr := modules.GetModule("finrbank")
 	require.Nil(t, cerr)
 
-	var aggs []*parsedAggregate
+	var aggs []*modbatch.ParsedAggregate
 	chunkCount := 0
-	stats, cerr := streamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 2, map[int]bool{}, func(ch batchChunk) {
+	stats, cerr := modbatch.StreamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 2, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		chunkCount++
 		aggs = append(aggs, ch.Aggregates...)
 	})
@@ -113,8 +114,8 @@ c,CIF1001,Alice,Smith,alice@example.com
 	assert.False(t, hasVer2)
 
 	// Simulate restart skipping chunk 0: only chunk 1 (CIF1001) should be emitted.
-	var resumed []*parsedAggregate
-	_, cerr = streamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 2, map[int]bool{0: true}, func(ch batchChunk) {
+	var resumed []*modbatch.ParsedAggregate
+	_, cerr = modbatch.StreamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 2, map[int]bool{0: true}, func(ch modbatch.BatchChunk) {
 		resumed = append(resumed, ch.Aggregates...)
 	})
 	require.Nil(t, cerr)
@@ -124,7 +125,7 @@ c,CIF1001,Alice,Smith,alice@example.com
 	assert.Equal(t, "CIF1001", cust.CIF)
 }
 
-func TestStreamJSONAggregates(t *testing.T) {
+func TestBatch_StreamJSONAggregates(t *testing.T) {
 	jsonEnvelope := `{
   "module": "finrbank",
   "entity": "p",
@@ -169,9 +170,9 @@ func TestStreamJSONAggregates(t *testing.T) {
 	targetMod, cerr := modules.GetModule("finrbank")
 	require.Nil(t, cerr)
 
-	var aggs []*parsedAggregate
+	var aggs []*modbatch.ParsedAggregate
 	chunkCount := 0
-	stats, cerr := streamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "", "selvam", false, 1, map[int]bool{}, func(ch batchChunk) {
+	stats, cerr := modbatch.StreamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "", "selvam", false, 1, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		chunkCount++
 		aggs = append(aggs, ch.Aggregates...)
 	})
@@ -224,21 +225,21 @@ func TestStreamJSONAggregates(t *testing.T) {
 	assert.False(t, hasTenant2)
 }
 
-type stubDomainModule struct {
+type stubBatchDomainModule struct {
 	modules.BaseModule
 	reqs []*modules.Request
 }
 
-func (s *stubDomainModule) Execute(_ context.Context, req *modules.Request) *modules.Response {
+func (s *stubBatchDomainModule) Execute(_ context.Context, req *modules.Request) *modules.Response {
 	s.reqs = append(s.reqs, req)
 	return modules.CreateResponse(http.StatusOK, nil)
 }
 
-func (s *stubDomainModule) GetEntity(_ context.Context, _ string) *modules.Response {
+func (s *stubBatchDomainModule) GetEntity(_ context.Context, _ string) *modules.Response {
 	return modules.CreateResponse(http.StatusOK, nil)
 }
 
-func TestActiveDeleteRoutingAndChunkDispatch(t *testing.T) {
+func TestBatch_ActiveDeleteRoutingAndChunkDispatch(t *testing.T) {
 	csvContent := `#MODULE,finrbank
 #HDR,p,Id,Mnemonic,PlanName,Active
 #HDR,r,Id,InterestRate,Active
@@ -257,8 +258,8 @@ r,13,4.50,1
 	targetMod, cerr := modules.GetModule("finrbank")
 	require.Nil(t, cerr)
 
-	var csvAggs []*parsedAggregate
-	_, cerr = streamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 10, map[int]bool{}, func(ch batchChunk) {
+	var csvAggs []*modbatch.ParsedAggregate
+	_, cerr = modbatch.StreamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 10, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		csvAggs = append(csvAggs, ch.Aggregates...)
 	})
 	require.Nil(t, cerr)
@@ -296,8 +297,8 @@ r,13,4.50,1
 	jsonPath := filepath.Join(tmpDir, "finrbank-p-20261114.json")
 	require.NoError(t, os.WriteFile(jsonPath, []byte(jsonContent), 0o644))
 
-	var jsonAggs []*parsedAggregate
-	_, cerr = streamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "p", "selvam", false, 10, map[int]bool{}, func(ch batchChunk) {
+	var jsonAggs []*modbatch.ParsedAggregate
+	_, cerr = modbatch.StreamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "p", "selvam", false, 10, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		jsonAggs = append(jsonAggs, ch.Aggregates...)
 	})
 	require.Nil(t, cerr)
@@ -320,8 +321,8 @@ r,13,4.50,1
 	assert.Empty(t, jsonAggs[3].RowError)
 
 	// Verify chunk dispatch issues DELETE with IncludeDeleted=true and skips RowError records.
-	stub := &stubDomainModule{}
-	res := processChunk(context.Background(), stub, "finrbank", batchChunk{Index: 0, Aggregates: jsonAggs})
+	stub := &stubBatchDomainModule{}
+	res := modbatch.ProcessChunk(context.Background(), stub, "finrbank", modbatch.BatchChunk{Index: 0, Aggregates: jsonAggs})
 	assert.Equal(t, 2, res.Success)
 	require.Len(t, res.Failed, 2)
 	assert.Contains(t, res.Failed[0].Error, "positive Id")
@@ -336,7 +337,7 @@ r,13,4.50,1
 	assert.Equal(t, "/p", stub.reqs[1].Path)
 }
 
-func TestRecordLevelErrorResilienceAndErrNDJSON(t *testing.T) {
+func TestBatch_RecordLevelErrorResilienceAndErrNDJSON(t *testing.T) {
 	tmpDir := t.TempDir()
 	targetMod, cerr := modules.GetModule("finrbank")
 	require.Nil(t, cerr)
@@ -353,8 +354,8 @@ p,,GOOD01,Valid Plan,1000,1
 	csvPath := filepath.Join(tmpDir, "finrbank-20261114.csv")
 	require.NoError(t, os.WriteFile(csvPath, []byte(csvContent), 0o644))
 
-	var csvAggs []*parsedAggregate
-	stats, cerr := streamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 10, map[int]bool{}, func(ch batchChunk) {
+	var csvAggs []*modbatch.ParsedAggregate
+	stats, cerr := modbatch.StreamCSVAggregates(context.Background(), csvPath, targetMod, "finrbank", "selvam", 10, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		csvAggs = append(csvAggs, ch.Aggregates...)
 	})
 	require.Nil(t, cerr, "record-level CSV errors must not abort the batch stream")
@@ -376,32 +377,32 @@ p,,GOOD01,Valid Plan,1000,1
 	jsonPath := filepath.Join(tmpDir, "finrbank-p-20261114.json")
 	require.NoError(t, os.WriteFile(jsonPath, []byte(jsonContent), 0o644))
 
-	var jsonAggs []*parsedAggregate
-	_, cerr = streamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "p", "selvam", false, 10, map[int]bool{}, func(ch batchChunk) {
+	var jsonAggs []*modbatch.ParsedAggregate
+	_, cerr = modbatch.StreamJSONAggregates(context.Background(), jsonPath, targetMod, "finrbank", "p", "selvam", false, 10, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		jsonAggs = append(jsonAggs, ch.Aggregates...)
 	})
 	require.Nil(t, cerr, "record-level JSON errors must not abort the batch stream")
 	require.Len(t, jsonAggs, 3)
-	assert.Contains(t, jsonAggs[0].RowError, "negative Id")
+	assert.Contains(t, jsonAggs[0].RowError, "invalid Id")
 	assert.NotEmpty(t, jsonAggs[1].RowError)
 	assert.Empty(t, jsonAggs[2].RowError)
 
 	// Verify chunk execution succeeds on valid row and isolates failures.
-	stub := &stubDomainModule{}
-	res := processChunk(context.Background(), stub, "finrbank", batchChunk{Index: 0, Aggregates: jsonAggs})
+	stub := &stubBatchDomainModule{}
+	res := modbatch.ProcessChunk(context.Background(), stub, "finrbank", modbatch.BatchChunk{Index: 0, Aggregates: jsonAggs})
 	assert.Equal(t, 1, res.Success)
 	require.Len(t, res.Failed, 2)
 	require.Len(t, stub.reqs, 1)
 
-	// 3. streamingErrWriter writes "_error" to .err.ndjson, and re-ingesting strips "_error".
+	// 3. StreamingErrWriter writes "_error" to .err.ndjson, and re-ingesting strips "_error".
 	errOutPath := filepath.Join(tmpDir, "finrbank-p-20261114.err.ndjson")
-	ew := newStreamingErrWriter(errOutPath, true, "finrbank", "EXEC1", false)
+	ew := modbatch.NewStreamingErrWriter(errOutPath, true, "finrbank", "EXEC1", false)
 	require.NoError(t, ew.WriteFailed(res.Failed))
 	require.NoError(t, ew.Close())
 
 	// Append recovery write on the same file does not split or truncate.
-	ewRec := newStreamingErrWriter(errOutPath, true, "finrbank", "EXEC1", true)
-	require.NoError(t, ewRec.WriteFailed([]*failedAggregate{{Agg: jsonAggs[2], Error: "simulated recovery err"}}))
+	ewRec := modbatch.NewStreamingErrWriter(errOutPath, true, "finrbank", "EXEC1", true)
+	require.NoError(t, ewRec.WriteFailed([]*modbatch.FailedAggregate{{Agg: jsonAggs[2], Error: "simulated recovery err"}}))
 	require.NoError(t, ewRec.Close())
 	assert.Equal(t, errOutPath, ewRec.Path)
 
@@ -415,8 +416,8 @@ p,,GOOD01,Valid Plan,1000,1
 	assert.Equal(t, jsonAggs[0].RowError, firstErrObj["_error"])
 
 	// Re-ingest .err.ndjson: "_error" must be stripped cleanly by sanitizeJSONMapInPlace.
-	var reingested []*parsedAggregate
-	_, cerr = streamJSONAggregates(context.Background(), errOutPath, targetMod, "finrbank", "p", "selvam", true, 10, map[int]bool{}, func(ch batchChunk) {
+	var reingested []*modbatch.ParsedAggregate
+	_, cerr = modbatch.StreamJSONAggregates(context.Background(), errOutPath, targetMod, "finrbank", "p", "selvam", true, 10, map[int]bool{}, func(ch modbatch.BatchChunk) {
 		reingested = append(reingested, ch.Aggregates...)
 	})
 	require.Nil(t, cerr)

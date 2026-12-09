@@ -222,7 +222,7 @@ function CartesianAxes({
 }
 
 export default function OlapChartRenderer({ artifact }) {
-  const { t } = useI18n();
+  const { t, resolveGridLabel, formatGridValue } = useI18n();
   const [viewMode, setViewMode] = useState(
     artifact?.ui_representation === 'grid' ? 'grid' : 'chart'
   );
@@ -230,6 +230,7 @@ export default function OlapChartRenderer({ artifact }) {
 
   const {
     columns = [],
+    column_meta = [],
     rows = [],
     ui_representation = 'grid',
     ui_config = {},
@@ -239,6 +240,35 @@ export default function OlapChartRenderer({ artifact }) {
     row_count,
     duration_ms,
   } = artifact || {};
+
+  const colMetaMap = useMemo(() => {
+    const map = new Map();
+    if (Array.isArray(column_meta)) {
+      column_meta.forEach((m) => {
+        if (m && m.field) map.set(m.field, m);
+      });
+    }
+    return map;
+  }, [column_meta]);
+
+  const getColLabel = (col) => {
+    const meta = colMetaMap.get(col);
+    if (meta?.i18n_key) {
+      return resolveGridLabel(meta.i18n_key, col);
+    }
+    if (tool_name) {
+      return resolveGridLabel(`olap.${String(tool_name).toLowerCase()}.${col}`, col);
+    }
+    return resolveGridLabel(col, col);
+  };
+
+  const formatCellVal = (col, val) => {
+    const meta = colMetaMap.get(col);
+    if (meta?.go_type) {
+      return formatGridValue(val, meta.go_type);
+    }
+    return isNumericValue(val) ? formatNumber(val) : String(val ?? '');
+  };
 
   const { labelCol, numericCols, xCol, yCol, gridCols } = useMemo(() => {
     if (!columns.length || !rows.length) {
@@ -373,18 +403,19 @@ export default function OlapChartRenderer({ artifact }) {
       )}
 
       <div className="olap-viz-body">
-        {effectiveMode === 'grid' && <GridView columns={gridCols} rows={rows} />}
-        {effectiveMode === 'kpi' && <KpiView columns={numericCols.length ? numericCols : gridCols} rows={rows} />}
+        {effectiveMode === 'grid' && <GridView columns={gridCols} rows={rows} getColLabel={getColLabel} formatCellVal={formatCellVal} />}
+        {effectiveMode === 'kpi' && <KpiView columns={numericCols.length ? numericCols : gridCols} rows={rows} getColLabel={getColLabel} formatCellVal={formatCellVal} />}
         {isBarMode && (
           <BarChartView
             rows={rows}
             labelCol={labelCol}
             numericCols={effectiveMode === 'bar' ? [numericCols[0]] : numericCols}
             stacked={effectiveMode === 'stacked_bar'}
+            getColLabel={getColLabel}
           />
         )}
         {isPieMode && (
-          <PieChartView rows={rows} labelCol={labelCol} valueCol={numericCols[0]} />
+          <PieChartView rows={rows} labelCol={labelCol} valueCol={numericCols[0]} getColLabel={getColLabel} />
         )}
         {isLineMode && (
           <LineChartView
@@ -392,6 +423,7 @@ export default function OlapChartRenderer({ artifact }) {
             labelCol={labelCol}
             numericCols={effectiveMode === 'line' && numericCols.length === 1 ? numericCols : (effectiveMode === 'line' ? [numericCols[0]] : numericCols)}
             stacked={effectiveMode === 'stacked_line' || effectiveMode === 'area'}
+            getColLabel={getColLabel}
           />
         )}
         {effectiveMode === 'scatter' && (
@@ -400,6 +432,7 @@ export default function OlapChartRenderer({ artifact }) {
             labelCol={labelCol}
             xCol={xCol}
             yCol={yCol}
+            getColLabel={getColLabel}
           />
         )}
       </div>
@@ -407,14 +440,14 @@ export default function OlapChartRenderer({ artifact }) {
   );
 }
 
-function GridView({ columns, rows }) {
+function GridView({ columns, rows, getColLabel = humanizeCol, formatCellVal }) {
   return (
     <div className="olap-table-wrap">
       <table className="olap-table">
         <thead>
           <tr>
             {columns.map((col) => (
-              <th key={col}>{col}</th>
+              <th key={col}>{getColLabel(col)}</th>
             ))}
           </tr>
         </thead>
@@ -422,7 +455,9 @@ function GridView({ columns, rows }) {
           {rows.map((r, idx) => (
             <tr key={idx}>
               {columns.map((col) => (
-                <td key={col}>{isNumericValue(r[col]) ? formatNumber(r[col]) : String(r[col] ?? '')}</td>
+                <td key={col}>
+                  {formatCellVal ? formatCellVal(col, r[col]) : (isNumericValue(r[col]) ? formatNumber(r[col]) : String(r[col] ?? ''))}
+                </td>
               ))}
             </tr>
           ))}
@@ -432,21 +467,21 @@ function GridView({ columns, rows }) {
   );
 }
 
-function KpiView({ columns, rows }) {
+function KpiView({ columns, rows, getColLabel = humanizeCol, formatCellVal }) {
   const first = rows[0] || {};
   return (
     <div className="olap-kpi-grid">
       {columns.map((col) => (
         <div key={col} className="olap-kpi-tile">
-          <div className="olap-kpi-label">{humanizeCol(col)}</div>
-          <div className="olap-kpi-value">{formatNumber(first[col])}</div>
+          <div className="olap-kpi-label">{getColLabel(col)}</div>
+          <div className="olap-kpi-value">{formatCellVal ? formatCellVal(col, first[col]) : formatNumber(first[col])}</div>
         </div>
       ))}
     </div>
   );
 }
 
-function BarChartView({ rows, labelCol, numericCols, stacked }) {
+function BarChartView({ rows, labelCol, numericCols, stacked, getColLabel = humanizeCol }) {
   const width = 660;
   const height = 280;
   const pad = { top: 20, right: 20, bottom: 56, left: 78 };
@@ -466,7 +501,7 @@ function BarChartView({ rows, labelCol, numericCols, stacked }) {
   const seriesCount = Math.max(1, numericCols.length);
   const singleBarW = stacked ? groupW : Math.max(6, (groupW - (seriesCount - 1) * 3) / seriesCount);
   const labelStep = Math.max(1, Math.ceil(rows.length / 10));
-  const yTitle = numericCols.length === 1 ? humanizeCol(numericCols[0]) : 'Value';
+  const yTitle = numericCols.length === 1 ? getColLabel(numericCols[0]) : 'Value';
 
   return (
     <div>
@@ -478,7 +513,7 @@ function BarChartView({ rows, labelCol, numericCols, stacked }) {
           plotW={plotW}
           plotH={plotH}
           yScale={yScale}
-          xTitle={humanizeCol(labelCol)}
+          xTitle={getColLabel(labelCol)}
           yTitle={yTitle}
         />
         {rows.map((r, i) => {
@@ -502,7 +537,7 @@ function BarChartView({ rows, labelCol, numericCols, stacked }) {
                     rx="3"
                     fill={PALETTE[ci % PALETTE.length]}
                   >
-                    <title>{`${r[labelCol]} • ${humanizeCol(col)}: ${formatNumber(v)}`}</title>
+                    <title>{`${r[labelCol]} • ${getColLabel(col)}: ${formatNumber(v)}`}</title>
                   </rect>
                 );
               })}
@@ -525,7 +560,7 @@ function BarChartView({ rows, labelCol, numericCols, stacked }) {
         {numericCols.map((col, ci) => (
           <span key={col} className="olap-legend-item">
             <span className={`olap-swatch olap-swatch-${ci % 8}`} />
-            {humanizeCol(col)}
+            {getColLabel(col)}
           </span>
         ))}
       </div>
@@ -533,7 +568,7 @@ function BarChartView({ rows, labelCol, numericCols, stacked }) {
   );
 }
 
-function PieChartView({ rows, labelCol, valueCol }) {
+function PieChartView({ rows, labelCol, valueCol, getColLabel = humanizeCol }) {
   const sliced = rows.slice(0, 12);
   const total = sliced.reduce((s, r) => s + Math.max(0, toNumber(r[valueCol])), 0) || 1;
   let cumulative = 0;
@@ -588,7 +623,7 @@ function PieChartView({ rows, labelCol, valueCol }) {
       </svg>
       <div className="olap-pie-legend">
         <div className="olap-meta-text" style={{ width: '100%', fontWeight: 700, marginBottom: '2px' }}>
-          {humanizeCol(valueCol)} • Total: {formatNumber(total)}
+          {getColLabel(valueCol)} • Total: {formatNumber(total)}
         </div>
         {sliced.map((r, i) => {
           const val = Math.max(0, toNumber(r[valueCol]));
@@ -608,7 +643,7 @@ function PieChartView({ rows, labelCol, valueCol }) {
   );
 }
 
-function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
+function LineChartView({ rows, labelCol, numericCols, stacked = false, getColLabel = humanizeCol }) {
   const width = 660;
   const height = 270;
   const pad = { top: 20, right: 20, bottom: 54, left: 78 };
@@ -634,7 +669,7 @@ function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
   const yScale = computeNiceScale(rawMin, rawMax, 5);
   const ySpan = Math.max(yScale.max - yScale.min, 1);
   const labelStep = Math.max(1, Math.ceil(rows.length / 10));
-  const yTitle = numericCols.length === 1 ? humanizeCol(numericCols[0]) : 'Value';
+  const yTitle = numericCols.length === 1 ? getColLabel(numericCols[0]) : 'Value';
 
   const getX = (i) => pad.left + (rows.length === 1 ? plotW / 2 : (i / (rows.length - 1)) * plotW);
   const getY = (val) => pad.top + plotH - ((val - yScale.min) / ySpan) * plotH;
@@ -649,7 +684,7 @@ function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
           plotW={plotW}
           plotH={plotH}
           yScale={yScale}
-          xTitle={humanizeCol(labelCol)}
+          xTitle={getColLabel(labelCol)}
           yTitle={yTitle}
         />
 
@@ -683,7 +718,7 @@ function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
               <polyline fill="none" stroke={color} strokeWidth="2.5" points={polyline} />
               {pts.map((p, i) => (
                 <circle key={i} cx={p.x} cy={p.y} r="3.8" fill={color}>
-                  <title>{`${p.label} • ${humanizeCol(col)}: ${formatNumber(p.raw)}`}</title>
+                  <title>{`${p.label} • ${getColLabel(col)}: ${formatNumber(p.raw)}`}</title>
                 </circle>
               ))}
             </g>
@@ -710,7 +745,7 @@ function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
         {numericCols.map((col, ci) => (
           <span key={col} className="olap-legend-item">
             <span className={`olap-swatch olap-swatch-${ci % 8}`} />
-            {humanizeCol(col)}
+            {getColLabel(col)}
           </span>
         ))}
       </div>
@@ -718,7 +753,7 @@ function LineChartView({ rows, labelCol, numericCols, stacked = false }) {
   );
 }
 
-function ScatterPlotView({ rows, xCol, yCol, labelCol }) {
+function ScatterPlotView({ rows, xCol, yCol, labelCol, getColLabel = humanizeCol }) {
   const width = 660;
   const height = 270;
   const pad = { top: 20, right: 24, bottom: 52, left: 78 };
@@ -743,8 +778,8 @@ function ScatterPlotView({ rows, xCol, yCol, labelCol }) {
           plotH={plotH}
           xScale={xScale}
           yScale={yScale}
-          xTitle={humanizeCol(xCol)}
-          yTitle={humanizeCol(yCol)}
+          xTitle={getColLabel(xCol)}
+          yTitle={getColLabel(yCol)}
         />
         {rows.map((r, i) => {
           const xv = toNumber(r[xCol]);
@@ -753,7 +788,7 @@ function ScatterPlotView({ rows, xCol, yCol, labelCol }) {
           const cy = pad.top + plotH - ((yv - yScale.min) / ySpan) * plotH;
           return (
             <circle key={i} cx={cx} cy={cy} r="5" fill={PALETTE[0]} fillOpacity="0.82">
-              <title>{`${r[labelCol] ? `${r[labelCol]} • ` : ''}${humanizeCol(xCol)}: ${formatNumber(xv)}, ${humanizeCol(yCol)}: ${formatNumber(yv)}`}</title>
+              <title>{`${r[labelCol] ? `${r[labelCol]} • ` : ''}${getColLabel(xCol)}: ${formatNumber(xv)}, ${getColLabel(yCol)}: ${formatNumber(yv)}`}</title>
             </circle>
           );
         })}

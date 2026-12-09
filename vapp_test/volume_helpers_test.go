@@ -99,8 +99,12 @@ func resolveTenantConfigFileFor(t *testing.T, defaultMnemonic, defaultName, defa
 }
 
 func newUserPasswordForID(adminUserID, userid string) (*coremodel.UserPassword, core.Err) {
+	hashed, hashErr := common.HashPassword(userid + pwdSuffix)
+	if hashErr != nil {
+		return nil, core.AsErr(core.ErrSystem, hashErr)
+	}
 	return dmodelcore.New(adminUserID, func(up *coremodel.UserPassword) core.Err {
-		up.PasswordHash = common.HashWithSHA256(userid + pwdSuffix)
+		up.PasswordHash = hashed
 		up.Since = time.Now().UTC().Truncate(time.Second)
 		return nil
 	})

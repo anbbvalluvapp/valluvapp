@@ -2,15 +2,19 @@
 
 show_help() {
     echo "Usage: $0 build [server|local|all]"
+    echo "       $0 geni18n [-strict] [args...]"
     echo "       $0 <sysid> run [args...]"
+    echo "       $0 <sysid> test [\"CSV\"] [go-test-flags...]"
     echo "       $0 local run [args...]"
     echo "       $0 run docker"
     echo ""
     echo "Commands:"
-    echo "  build [server|local|all]    Build binaries (server, local, or all; defaults to all)"
-    echo "  <sysid> run [args...]       Run central server with specified sysid"
-    echo "  local run [args...]         Run lightweight desktop host (vappu)"
-    echo "  run docker                  Start DB containers (dbdc.sh) and rebuild/restart app stack (sysdc.sh)"
+    echo "  build [server|local|all]        Build binaries (server, local, or all; defaults to all)"
+    echo "  geni18n [-strict]               Sync UI locales/<lang>/grid.json from domain schemas & OLAP catalogs"
+    echo "  <sysid> run [args...]           Run central server with specified sysid"
+    echo "  <sysid> test [\"CSV\"] [flags]    Run vapp_test (-count=1 -v -timeout=30m; CSV maps to -run)"
+    echo "  local run [args...]             Run lightweight desktop host (vappu)"
+    echo "  run docker                      Start DB containers (dbdc.sh) and rebuild/restart app stack (sysdc.sh)"
     exit 1
 }
 
@@ -51,6 +55,60 @@ do_run_server() {
     (
         cd "${RUN_DIR}" || exit 1
         VAPP_SYSID="${target_sysid}" exec "${SERVERAPP}" "$@"
+    )
+    exit $?
+}
+
+do_run_test() {
+    target_sysid="$1"
+    shift
+
+    env_file=""
+    if [ -f "${RUNTIME_DIR}/${target_sysid}.env" ]; then
+        env_file="${RUNTIME_DIR}/${target_sysid}.env"
+    elif [ -f "${SCRIPT_DIR}/zexec/${target_sysid}.env" ]; then
+        env_file="${SCRIPT_DIR}/zexec/${target_sysid}.env"
+    elif [ -f "${SCRIPT_DIR}/${target_sysid}.env" ]; then
+        env_file="${SCRIPT_DIR}/${target_sysid}.env"
+    else
+        echo "Error: Environment profile '${target_sysid}.env' not found in '${RUNTIME_DIR}', '${SCRIPT_DIR}/zexec', or '${SCRIPT_DIR}'."
+        exit 1
+    fi
+
+    csv_patterns=""
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            -*) ;;
+            *)
+                csv_patterns="$1"
+                shift
+                ;;
+        esac
+    fi
+
+    run_regex=""
+    if [ -n "${csv_patterns}" ]; then
+        run_regex="$(printf '%s' "${csv_patterns}" | awk -F',' '{
+            out = ""
+            for (i = 1; i <= NF; i++) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+                if ($i != "") {
+                    out = (out == "" ? $i : out "|" $i)
+                }
+            }
+            print out
+        }')"
+    fi
+
+    (
+        load_test_env "${env_file}"
+        export VAPP_SYSID="${target_sysid}"
+        cd "${SCRIPT_DIR}/vapp_test" || exit 1
+        if [ -n "${run_regex}" ]; then
+            exec go test -count=1 -v -timeout=30m -run "${run_regex}" "$@" .
+        else
+            exec go test -count=1 -v -timeout=30m "$@" .
+        fi
     )
     exit $?
 }
@@ -98,6 +156,13 @@ if [ "$1" = "build" ]; then
     }
 
     build_local() {
+        if [ "${SKIP_GENI18N:-0}" != "1" ] && [ -x "${SERVERAPP}" ]; then
+            echo "Syncing UI grid i18n catalogs (geni18n)..."
+            VAPP_REQUIRE_SYSCONTEXT=false "${SERVERAPP}" geni18n -locales "${SCRIPT_DIR}/theui/theapp/src/locales" || exit 1
+            if [ -d "${SCRIPT_DIR}/theui/theself/src/locales" ]; then
+                VAPP_REQUIRE_SYSCONTEXT=false "${SERVERAPP}" geni18n -customer -locales "${SCRIPT_DIR}/theui/theself/src/locales" || exit 1
+            fi
+        fi
         echo "Building deployable web frontend (theui)..."
         (
             cd "${SCRIPT_DIR}/theui" || exit 1
@@ -140,7 +205,21 @@ if [ "$1" = "build" ]; then
     exit $?
 fi
 
-# 2. Run command: sysid is the first parameter (<sysid> run [args...])
+# 2. Offline i18n catalog sync command
+if [ "$1" = "geni18n" ]; then
+    shift
+    if [ ! -x "${SERVERAPP}" ]; then
+        echo "Error: ${SERVERAPP} binary not found. Run '$0 build server' first."
+        exit 1
+    fi
+    VAPP_REQUIRE_SYSCONTEXT=false "${SERVERAPP}" geni18n -locales "${SCRIPT_DIR}/theui/theapp/src/locales" "$@" || exit 1
+    if [ -d "${SCRIPT_DIR}/theui/theself/src/locales" ]; then
+        VAPP_REQUIRE_SYSCONTEXT=false "${SERVERAPP}" geni18n -customer -locales "${SCRIPT_DIR}/theui/theself/src/locales" "$@" || exit 1
+    fi
+    exit 0
+fi
+
+# 3. Run command: sysid is the first parameter (<sysid> run [args...])
 sysid="$1"
 shift
 
@@ -150,9 +229,14 @@ if [ "$sysid" = "docker" ] || { [ "$sysid" = "run" ] && [ "$1" = "docker" ]; }; 
     fi
     (
         cd "${SCRIPT_DIR}/zexec" || exit 1
-        ./dbdc.sh && ./sysdc.sh down && ./sysdc.sh
+        ./dbdc.sh && ./sysdc.sh down && ./sysdc.sh "$@"
     )
     exit $?
+fi
+
+if [ "$1" = "test" ]; then
+    shift
+    do_run_test "${sysid}" "$@"
 fi
 
 if [ "$1" = "run" ]; then

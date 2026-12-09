@@ -41,6 +41,8 @@ resolve_server_bin() {
         VAPP_BIN="${SCRIPT_DIR}/vapps${BIN_EXT}"
     elif [ -f "${SCRIPT_DIR}/vapps" ]; then
         VAPP_BIN="${SCRIPT_DIR}/vapps"
+    elif [ -n "${VAPP_TENANT_DIR:-}" ] && [ -x "${VAPP_TENANT_DIR}/vapps${BIN_EXT}" ]; then
+        VAPP_BIN="${VAPP_TENANT_DIR}/vapps${BIN_EXT}"
     else
         VAPP_BIN="${DEPLOY_DIR}/vapps${BIN_EXT}"
     fi

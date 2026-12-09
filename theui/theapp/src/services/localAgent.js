@@ -167,13 +167,19 @@ export async function checkLocalAIEngineHealth() {
             if (ct.includes('application/json')) {
                 const data = await resp.json();
                 if (data && data.mode === 'local') {
+                    const resolvedDataModel = data.data_model || data.model || '';
+                    const resolvedOlapModel = data.olap_model || data.model || '';
                     cachedAIEngineHealth = {
                         online: true,
                         mode: 'local',
-                        model: data.model || 'gemma4:26b-it-q4_K_M',
-                        activeParams: '4B Active',
+                        model: resolvedDataModel,
+                        dataModel: resolvedDataModel,
+                        olapModel: resolvedOlapModel,
+                        activeParams: 'Local Ollama',
                         device: 'Local Ollama',
-                        url: data.url || LOCAL_HOST_URL
+                        url: data.data_url || data.url || LOCAL_HOST_URL,
+                        dataUrl: data.data_url || data.url || LOCAL_HOST_URL,
+                        olapUrl: data.olap_url || data.url || LOCAL_HOST_URL
                     };
                     return cachedAIEngineHealth;
                 }
@@ -398,45 +404,9 @@ export async function runLocalAgentQuery(optionsOrQuery, ...rest) {
         });
     });
 
-    onProgress && onProgress({
-        type: 'status',
-        text: 'Analyzing query with local Gemma4 MoE (4B active)...'
-    });
-
-    const localUrl = health.url || LOCAL_HOST_URL;
-    const localModel = health.model || 'gemma4:26b-it-q4_K_M';
-
-    const chatPayload = {
-        model: localModel,
-        messages: [
-            {
-                role: 'system',
-                content: 'You are Jeeboombaa Query running locally on client hardware. Use available tools to fulfill user queries. Accept empty results as valid query responses and formulate a concise final answer.'
-            },
-            {
-                role: 'user',
-                content: query
-            }
-        ],
-        tools: functionDefinitions.length > 0 ? functionDefinitions : undefined
-    };
-
-    let localResp;
-    try {
-        const resp = await fetch(`${localUrl}/v1/chat/completions`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Tenant-Mnemonic': mnemonic
-            },
-            body: JSON.stringify(chatPayload)
-        });
-        if (!resp.ok) {
-            throw new Error(`Local host returned ${resp.status}`);
-        }
-        localResp = await resp.json();
-    } catch (err) {
-        console.warn('Local engine invocation failed, falling back directly to central agent:', err);
+    const localUrl = (health.dataUrl || health.url || LOCAL_HOST_URL).replace(/\/+$/, '');
+    const localModel = health.dataModel || health.model || '';
+    if (!localModel) {
         return runRemoteAgentQuery({
             query,
             title,
@@ -448,18 +418,84 @@ export async function runLocalAgentQuery(optionsOrQuery, ...rest) {
         });
     }
 
-    const choice = localResp.choices && localResp.choices[0];
-    const message = choice && choice.message;
-    let finalReply = message ? message.content : 'No response from local engine.';
+    onProgress && onProgress({
+        type: 'status',
+        text: `Analyzing query with local ${localModel}...`
+    });
 
-    if (message && message.tool_calls && message.tool_calls.length > 0) {
+    const messages = [
+        {
+            role: 'system',
+            content: 'You are Jeeboombaa Query running locally on client hardware. Use available tools to fulfill user queries (call execute_<module>_describe_entity first when schema details are needed). Accept empty results as valid query responses and formulate a concise final answer.'
+        },
+        {
+            role: 'user',
+            content: query
+        }
+    ];
+
+    let finalReply = 'No response from local engine.';
+    let totalTokens = 0;
+    const maxLocalLoops = 5;
+
+    for (let loop = 0; loop < maxLocalLoops; loop++) {
+        let localResp;
+        try {
+            const resp = await fetch(`${localUrl}/v1/chat/completions`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: localModel,
+                    messages,
+                    tools: functionDefinitions.length > 0 ? functionDefinitions : undefined,
+                    temperature: 0.1
+                })
+            });
+            if (!resp.ok) {
+                throw new Error(`Local host returned ${resp.status}`);
+            }
+            localResp = await resp.json();
+        } catch (err) {
+            if (loop === 0) {
+                console.warn('Local engine invocation failed, falling back directly to central agent:', err);
+                return runRemoteAgentQuery({
+                    query,
+                    title,
+                    mnemonic,
+                    user,
+                    conversationId: cid,
+                    currentModule,
+                    onProgress
+                });
+            }
+            console.warn('Local synthesis/follow-up failed:', err);
+            break;
+        }
+
+        totalTokens += localResp?.usage?.total_tokens || 0;
+        const message = localResp?.choices?.[0]?.message;
+        if (!message) {
+            break;
+        }
+        messages.push(message);
+
+        if (!message.tool_calls || message.tool_calls.length === 0) {
+            if (message.content) {
+                finalReply = message.content;
+            }
+            if (steps.length > 0) {
+                onProgress && onProgress({ type: 'step', bullet: 'Responding' });
+            }
+            break;
+        }
+
         for (const toolCall of message.tool_calls) {
             const fnName = toolCall.function.name;
             let fnArgs = {};
             try {
                 fnArgs = typeof toolCall.function.arguments === 'string'
                     ? JSON.parse(toolCall.function.arguments)
-                    : toolCall.function.arguments;
+                    : (toolCall.function.arguments || {});
             } catch (_) {
                 fnArgs = { raw: toolCall.function.arguments };
             }
@@ -511,39 +547,17 @@ export async function runLocalAgentQuery(optionsOrQuery, ...rest) {
                 bullet: formatLocalStepBullet(fnName, fnArgs)
             });
 
-            onProgress && onProgress({
-                type: 'status',
-                text: 'Synthesizing final response from local engine...'
+            messages.push({
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                content: JSON.stringify(toolObservation)
             });
-
-            const followUpPayload = {
-                model: localModel,
-                messages: [
-                    ...chatPayload.messages,
-                    message,
-                    {
-                        role: 'tool',
-                        tool_call_id: toolCall.id,
-                        content: JSON.stringify(toolObservation)
-                    }
-                ]
-            };
-
-            try {
-                const synthResp = await fetch(`${localUrl}/v1/chat/completions`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(followUpPayload)
-                });
-                if (synthResp.ok) {
-                    const synthData = await synthResp.json();
-                    finalReply = synthData.choices?.[0]?.message?.content || finalReply;
-                    onProgress && onProgress({ type: 'step', bullet: 'Responding' });
-                }
-            } catch (synthErr) {
-                console.warn('Synthesis step failed, displaying raw tool data:', synthErr);
-            }
         }
+
+        onProgress && onProgress({
+            type: 'status',
+            text: 'Synthesizing response from local engine...'
+        });
     }
 
     const durationMs = Math.round(performance.now() - startTime);
@@ -575,8 +589,9 @@ export async function runLocalAgentQuery(optionsOrQuery, ...rest) {
         steps,
         results,
         durationMs,
-        activeParams: '4B Active',
-        model: 'Gemma4-MoE'
+        totalTokens,
+        activeParams: 'Local Ollama',
+        model: localModel
     };
 }
 

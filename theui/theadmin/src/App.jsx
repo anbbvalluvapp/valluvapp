@@ -9,6 +9,7 @@ import { ADMIN_ENTITIES } from './entities.js';
 import { useI18n } from './services/i18n.jsx';
 import Login from './components/Login.jsx';
 import EntityManager from './components/EntityManager.jsx';
+import RolePermissionsMatrix from './components/RolePermissionsMatrix.jsx';
 import { ChangePasswordModal, ReauthModal } from './components/AuthModals.jsx';
 
 function formatCountdown(expiresAt) {
@@ -31,7 +32,8 @@ export default function App() {
   const [countdown, setCountdown] = useState('');
 
   useEffect(() => {
-    document.title = mnemonic ? t('app.pageTitleTenant', { tenant: mnemonic }) : t('app.pageTitle');
+    const cleanMnemonic = (mnemonic || '').trim().toLowerCase();
+    document.title = cleanMnemonic ? t('app.pageTitleTenant', { tenant: cleanMnemonic }) : t('app.pageTitle');
   }, [mnemonic, t]);
 
   useEffect(() => {
@@ -95,12 +97,19 @@ export default function App() {
     setChangePwdOpen(false);
   };
 
+  useEffect(() => {
+    if (tenantInfo && !tenantInfo.SelfCareEnabled && activeKey === 'selfcareusers') {
+      setActiveKey(ADMIN_ENTITIES[0].key);
+    }
+  }, [tenantInfo, activeKey]);
+
   if (!session) {
     return <Login mnemonic={mnemonic} onLogin={handleLogin} />;
   }
 
   const activeEntity = ADMIN_ENTITIES.find((e) => e.key === activeKey) || ADMIN_ENTITIES[0];
   const authMode = tenantInfo?.AuthMode || 'local';
+  const rbacMode = tenantInfo?.RBACMode || 'enforce';
 
   return (
     <div className="adm-shell">
@@ -110,6 +119,9 @@ export default function App() {
           <span className="adm-badge">{tenantInfo?.BrandName || tenantInfo?.Name || mnemonic}</span>
           <span className={`adm-badge ${authMode === 'oidc' ? 'adm-badge-oidc' : ''}`}>
             {t('app.appAuthBadge', { mode: authMode.toUpperCase() })}
+          </span>
+          <span className="adm-badge">
+            {t('app.rbacBadge', { mode: rbacMode.toUpperCase() })}
           </span>
         </div>
         <div className="adm-header-right">
@@ -152,7 +164,9 @@ export default function App() {
 
       <aside className="adm-sidebar">
         <div className="adm-nav-section">{t('nav.identityAccess')}</div>
-        {ADMIN_ENTITIES.slice(0, 5).map((e) => (
+        {ADMIN_ENTITIES.slice(0, 6)
+          .filter((e) => e.key !== 'selfcareusers' || tenantInfo?.SelfCareEnabled)
+          .map((e) => (
           <button
             key={e.key}
             type="button"
@@ -162,8 +176,15 @@ export default function App() {
             {t(e.labelKey)}
           </button>
         ))}
+        <button
+          type="button"
+          className={`adm-nav-btn ${activeKey === 'rolepermissions' ? 'active' : ''}`}
+          onClick={() => setActiveKey('rolepermissions')}
+        >
+          {t('entities.rolepermissions')}
+        </button>
         <div className="adm-nav-section">{t('nav.referenceSetup')}</div>
-        {ADMIN_ENTITIES.filter((e, idx) => idx >= 5 && e.section !== 'operations').map((e) => (
+        {ADMIN_ENTITIES.filter((e, idx) => idx >= 6 && e.section !== 'operations').map((e) => (
           <button
             key={e.key}
             type="button"
@@ -187,7 +208,11 @@ export default function App() {
       </aside>
 
       <main className="adm-main">
-        <EntityManager mnemonic={mnemonic} entity={activeEntity} authMode={authMode} />
+        {activeKey === 'rolepermissions' ? (
+          <RolePermissionsMatrix mnemonic={mnemonic} rbacMode={rbacMode} />
+        ) : (
+          <EntityManager mnemonic={mnemonic} entity={activeEntity} authMode={authMode} />
+        )}
       </main>
 
       <ChangePasswordModal

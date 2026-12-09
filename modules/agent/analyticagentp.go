@@ -15,29 +15,13 @@ import (
 	"valluvapp/dmodels/agentmodel"
 	"valluvapp/dmodels/coremodel"
 	"valluvapp/modules"
+	"valluvapp/shared"
 )
 
 const (
 	maxLLMHistoryTurns = 12
 	maxOLAPToolCalls   = 3
 )
-
-type OLAPToolCall struct {
-	ToolName   string         `json:"tool_name"`
-	Args       map[string]any `json:"args,omitempty"`
-	PeriodExpr string         `json:"period_expr,omitempty"`
-	GeoExpr    string         `json:"geo_expr,omitempty"`
-	RoleHint   string         `json:"role_hint,omitempty"`
-	SubQuery   string         `json:"sub_query,omitempty"`
-}
-
-type OLAPLLMDecision struct {
-	Action    string         `json:"action"` // "call_tools" | "call_tool" | "broaden" | "respond" | "deny"
-	ToolCalls []OLAPToolCall `json:"tool_calls,omitempty"`
-	ToolName  string         `json:"tool_name,omitempty"`
-	Args      map[string]any `json:"args,omitempty"`
-	Message   string         `json:"message,omitempty"`
-}
 
 func (m *AgentModule) handleAnalyticChat(ctx context.Context, req *modules.Request) *modules.Response {
 	if m.analyticAgent == nil {
@@ -170,18 +154,25 @@ func (m *AgentModule) handleAnalyticReload(ctx context.Context, _ *modules.Reque
 }
 
 func (a *AnalyticAgent) enabledDomainModules(ctx context.Context) []string {
+	out := []string{"core", "agent"}
+	seen := map[string]bool{
+		"core":  true,
+		"agent": true,
+	}
 	cfg, ok := core.GetTenantConfig(ctx)
 	if !ok || len(cfg.Modules) == 0 {
-		return nil
+		return out
 	}
-	var out []string
 	for _, m := range cfg.Modules {
 		name := strings.ToLower(strings.TrimSpace(m.Name))
 		switch name {
 		case "", "core", "agent", "batch":
 			continue
 		default:
-			out = append(out, name)
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
 		}
 	}
 	return out
@@ -976,11 +967,83 @@ func buildVisualizationArtifact(tool *AnalyticTool, qRes *OLAPQueryResult) *OLAP
 		UIConfig:         resolvedUIConfig,
 		Display:          displayCfg,
 		Columns:          qRes.Columns,
+		ColumnMeta:       inferOLAPColumnMeta(tool, qRes.Columns, qRes.Rows),
 		Rows:             qRes.Rows,
 		RowCount:         qRes.RowCount,
 		Truncated:        qRes.Truncated,
 		DurationMs:       qRes.DurationMs,
 		AppliedParams:    qRes.BoundParams,
+	}
+}
+
+func inferOLAPColumnMeta(tool *AnalyticTool, columns []string, rows []map[string]any) []shared.GridColumn {
+	if len(columns) == 0 {
+		return nil
+	}
+	toolName := ""
+	if tool != nil {
+		toolName = strings.ToLower(strings.TrimSpace(tool.Name))
+	}
+	meta := make([]shared.GridColumn, 0, len(columns))
+	for _, col := range columns {
+		i18nKey := ""
+		if toolName != "" {
+			i18nKey = "olap." + toolName + "." + col
+		}
+		meta = append(meta, shared.GridColumn{
+			Field:   col,
+			I18nKey: i18nKey,
+			GoType:  inferOLAPColumnGoType(col, rows),
+		})
+	}
+	return meta
+}
+
+func inferOLAPColumnGoType(col string, rows []map[string]any) string {
+	for _, r := range rows {
+		v, ok := r[col]
+		if !ok || v == nil {
+			continue
+		}
+		switch tv := v.(type) {
+		case bool:
+			return "bool"
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+			return "int64"
+		case float32, float64:
+			return "float64"
+		case time.Time:
+			return "date"
+		case string:
+			s := strings.TrimSpace(tv)
+			if s == "" {
+				continue
+			}
+			if _, err := time.Parse("2006-01-02", s); err == nil {
+				return "date"
+			}
+			if _, err := time.Parse(time.RFC3339, s); err == nil {
+				return "date"
+			}
+			if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return "int64"
+			}
+			if _, err := strconv.ParseFloat(s, 64); err == nil {
+				return "float64"
+			}
+			return "string"
+		default:
+			return "string"
+		}
+	}
+	lc := strings.ToLower(strings.TrimSpace(col))
+	switch {
+	case lc == "cnt" || lc == "count" || strings.HasSuffix(lc, "_count") || strings.HasPrefix(lc, "count_"):
+		return "int64"
+	case strings.Contains(lc, "amount") || strings.Contains(lc, "total_") || strings.Contains(lc, "avg_") || strings.Contains(lc, "pct"):
+		return "float64"
+	default:
+		return "string"
 	}
 }
 

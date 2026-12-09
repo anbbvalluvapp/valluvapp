@@ -30,6 +30,7 @@ This file provides the mandatory execution rules, architectural context, and eng
 8. **Line-Ending Integrity:** All files in this repository MUST preserve their native EOL characters (`LF` or `CRLF` as appropriate). Never convert line endings when editing files.
 9. **No sub agents:** There shall be no sub agents. One agent doing its job just right.
 10. **No parallel agents:** Naturally, due to #9, there shall be no concurrent or parallel agents.
+11. **Centralized Tests (`vapp_test/`):** All Go test files (`*_test.go`) MUST live exclusively under `vapp_test/` (package `vapp_test`). Never create or leave `*_test.go` files inside implementation packages (`core`, `common`, `logging`, `dmodelcore`, `dmodels`, `persistence`, `modules/*`, `thesvcs`, `runner`, `themain`, `theuserapp`, etc.). When unit-testing unexported package behavior from `vapp_test`, expose minimal, documented wrappers or type aliases in the corresponding public `<name>.go` file (matching `thesvcs/admin.go`).
 ---
 
 ## 2. What This Repo Is & Layout
@@ -40,7 +41,7 @@ This file provides the mandatory execution rules, architectural context, and eng
 <folder>/
 ├── shared/           Sibling repo: tenant-facing SDK (shared/) & domain models (dmodels/).
 ├── example/          Sibling repo: example tenant hook packages (<mnemonic>/) & buildt.sh.
-├── runtime/          Shared runtime & deployment root (vapps, vappu, <sysid>.env, logging.json, logs/, tenants/<mnemonic>/).
+├── runtime/          Shared runtime & deployment root (vapps, vappu, <sysid>.env, logging.json, certs/, logs/, tenants/<mnemonic>/).
 └── valluvapp/        Core framework repo (this workspace):
     ├── core/         Low-level infrastructural types, entity interfaces, and tenant context.
     ├── common/       Shared cryptographic, utility, and authorization functions.
@@ -49,11 +50,12 @@ This file provides the mandatory execution rules, architectural context, and eng
     ├── persistence/  Dialect-agnostic Repository Engine (PostgreSQL/MySQL/MariaDB) with row-level multi-tenancy, soft-deletes, batch hydration, and OLAP E+T/L.
     ├── modules/      Pluggable business modules, generic CRUD/graph pipeline (modules/base/), dual AI agents (modules/agent/), and offline batch engine (modules/batch/).
     ├── thesvcs/      Central REST API Gateway (Gin), sliding HttpOnly JWT auth, and service orchestration.
-    ├── runner/       Administrative & daemon CLI runner (startsvcs, startadmin, managetenant, translatetodb, runbatch, loadolap, help, version).
+    ├── runner/       Administrative & daemon CLI runner (startsvcs, startadmin, startself, managetenant, translatetodb, runbatch, loadolap, geni18n, help, version).
     ├── themain/      Entry point for the central server executable (builds to ../runtime/vapps.<os>.<arch>).
     ├── theuserapp/   Lightweight local desktop runner embedding the compiled web UI (builds to ../runtime/vappu.<os>.<arch>).
-    ├── theui/        Isolated React 18 Vite SPAs sharing one package.json: theapp/ (business UI -> dist-app/) and theadmin/ (admin console -> dist-admin/), zero shared React code.
-    ├── zexec/        Environment templates (system.env_template), SQL init scripts, and Docker assets (sysdc.yml, oidcdc.yml, dbdc.yml).
+    ├── theui/        Isolated React 18 Vite SPAs sharing one package.json: theapp/ (business UI -> dist-app/), theadmin/ (admin console -> dist-admin/), and theself/ (customer self-care -> dist-self/), zero shared React code.
+    ├── vapp_test/    Centralized Go test suite (the ONLY directory permitted to contain *_test.go files; executed via ./vapp.sh <sysid> test).
+    ├── zexec/        Environment templates (system.env_template, local.env_template), SQL init scripts, TLS cert generator (gencerts.sh), and Docker assets (sysdc.yml, tlsdc.yml, oidcdc.yml, dbdc.yml).
     ├── docs/         All architectural and design documentation (only README.md belongs in the repo root).
     ├── setup.sh      Clones sibling shared/ and example/ repositories into <folder>/.
     └── vapp.sh       Unified Unix build and execution script.
@@ -88,6 +90,10 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 - **Concurrency:** Ensure goroutines have a clear lifecycle bounded by context cancellation or explicit shutdown; never hold locks across I/O or spawn unbounded per-request goroutines.
 - **Logging:** Always use the repository's `logging` package (`slog`-based structured logging); never use `fmt.Println` in production code paths.
 - **Configuration:** Load via environment variables and tenant config structs (`core.TenantConfig`), validated at startup with documented defaults.
+- **Public/Private File Split (`xxxxx.go` vs. `xxxxxp.go`):** For each Go source unit `<name>.go` in core/runtime packages (`core`, `common`, `logging`, `dmodelcore`, `persistence`, `modules/*`, `thesvcs`, `runner`), keep exported declarations (`type`, `const`, `var`, `func`, and exported methods) in `<name>.go`, and place unexported/private declarations, helper types, vars, consts, functions, and unexported methods in `<name>p.go` (exempting `init.go`, `errorcodes.go`, `main.go`, `dmodels/*`, `../example/*`, and `vapp_test/*_test.go`).
+- **Metadata & Shared Constants Over Hardcoded Literals:** Declare entity access/channel guardrails via `shared.HasAccessControl` on the model struct and resolve entity aliases via `DomainModule.ResolveEntityTable` instead of ad-hoc token maps or hardcoded alias switches; always reuse `shared.QueryKey*`, `shared.Op*`, `shared.Param*`, `core.*_ATTR_NAME`, and `common.MinPasswordLength` instead of repeating raw protocol, validation, or query strings across functions or packages.
+- **Single-Source Shared Utilities:** Consolidate cross-plane and cross-module helpers into one canonical utility instead of duplicating logic across services or parallel entity types (e.g., `core.ResolveActor`, `core.ResolveLimitPerFetch`, `core.ResolvePageSize`, `TenantConfig.HasModule`, `modules.ResolveTenant`, `modules/password*.go`, and `thesvcs/utilsp.go`). Remove dead types, helper stubs, and debug output (`fmt.Printf`/`fmt.Println`) immediately.
+- **Explicit Password & Auth Contracts:** Keep credential payloads explicit and uniform (`password` for login; `currentPassword`/`newPassword` for self-service change-password; dedicated `POST /api/:mnemonic/admin/set-password` with `{ targetType, id, newPassword }` for admin resets). Never rewrite raw HTTP JSON bodies as a CRUD middleware workaround for password resets (only `hashInitialUserPasswords` on initial `POST /u` and `POST /scu` user creation transforms inline initial passwords), never compare salted bcrypt hashes using string equality (`==` / `strings.EqualFold` — always verify plaintext via `common.VerifyPassword` against history), and never double-query or double-verify passwords within one request.
 
 ### Model-Driven & API Stability
 - **3-Verb REST Pipeline:** Domain models automatically drive `GET`, `POST` (unified deep-diff upserts for single entities or collections), and `DELETE` (universal soft-delete) via `modules/base/`. Preserve existing response envelopes (`PagedResult`, hydration rules, `X-Session-TTL` headers).
@@ -113,7 +119,7 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 ### Refactoring & Review Targets to Watch For
 - Unnecessary re-renders from unstable inline object/function props or missing memoization (`useMemo`/`useCallback`).
 - XSS risks: never render unvalidated or unsanitized user/LLM content via `dangerouslySetInnerHTML`.
-- Breaking shared UI components (`Modal`, grids, form controls, Jeeboombaa chat widgets) without checking all call sites across `theui/theapp/src/` (and keeping `theui/theadmin/src/` strictly isolated with zero shared React code).
+- Breaking shared UI components (`Modal`, grids, form controls, Jeeboombaa chat widgets) without checking all call sites across `theui/theapp/src/` (and keeping `theui/theadmin/src/` and `theui/theself/src/` strictly isolated with zero shared React code).
 
 ---
 
@@ -122,7 +128,7 @@ Both native execution (`./vapp.sh`, via WSL `Ubuntu-26.04` on Windows) and conta
 ### Security
 - **Authoritative Server Validation:** Validate inputs and model constraints at server trust boundaries (`thesvcs`, `modules/base/`, `persistence`); client-side validation is for UX only.
 - **Tenant Isolation:** Never bypass row-level tenant filtering or server-side authorization checks. Remember that in `-local` / `-ollama` agent mode, only LLM inference runs locally — all CRUD and tool executions still route through `-serverUrl` (`thesvcs`).
-* **Secrets Management:** Never hardcode secrets, API keys, or passwords in code, logs, or committed config. Use environment variables (`VAPP_JWT_KEY`, `VAPP_SYSPASSWORD`) or tenant config (`llm_api_key`).
+* **Secrets Management:** Never hardcode secrets, API keys, or passwords in code, logs, or committed config. Use environment variables (`VAPP_JWT_KEY`, `VAPP_SYSPASSWORD`, `VAPP_*_API_KEY`) or tenant config (`gemini_api_key`, `claude_api_key`, `openai_api_key`, `oidc.client_secret_env`).
 - **SQL Safety:** Use parameterized queries via the `persistence` engine exclusively; never string-concatenate SQL.
 - **Auth & Cookies:** Preserve `HttpOnly`, `Secure`, `SameSite`, and `HS256` pinning when touching session/JWT code in `thesvcs`.
 
@@ -144,9 +150,11 @@ Whenever verifying changes, always follow Rule #6:
 1. **Build Verification:**
    - On Windows, always invoke `./vapp.sh` via WSL `Ubuntu-26.04` interactive bash from `<folder>/valluvapp` (which has Go `1.26.4` and Node.js `24`/npm installed): `wsl -d Ubuntu-26.04 bash -ic "cd <wsl_path_to_folder>/valluvapp && ./vapp.sh build [server|local|all]"`.
    - `./vapp.sh build server` compiles `./themain` and tenant hooks (`../example/buildt.sh`) into `../runtime/vapps.<os>.<arch>` and `../runtime/tenants/<mnemonic>/<mnemonic>.<os>.<arch>`.
-   - `./vapp.sh build local` builds `theui` via Vite (`npm run build`), stages assets into `theuserapp/dist/theapp`, and compiles `./theuserapp` into `../runtime/vappu.<os>.<arch>`.
-2. **Native & Container Parity:**
-   - If a change introduces a new environment variable, port, or config file, update `zexec/*.env`, `Dockerfile`, `docker-compose.yml`, and `README.md` together.
+   - `./vapp.sh build local` builds `theui/theapp` via Vite (`npm run build` → `theui/dist-app/`), stages assets into `theuserapp/dist/theapp`, and compiles `./theuserapp` into `../runtime/vappu.<os>.<arch>`. Build the admin console via `npm run build:admin` → `theui/dist-admin/` and the self-care portal via `npm run build:self` → `theui/dist-self/`.
+2. **Safe Test Execution Policy:**
+   - When verifying changes via `./vapp.sh <sysid> test`, execute **only** non-destructive tests that perform **no DDL changes, no database data mutations, no volume/load tests, and no tenant creation** (pass an explicit filter via `./vapp.sh <sysid> test "TestA,TestB"`). Only run isolated user or password management checks when explicitly needed for password-flow verification.
+3. **Native & Container Parity:**
+   - If a change introduces a new environment variable, port, or config file, update `zexec/*.env_template`, `Dockerfile`, `docker-compose.yml`, and `README.md` together.
    - Ensure multi-stage Docker builds stay minimal and do not leak build-time secrets or dev dependencies into runtime images.
 
 ---

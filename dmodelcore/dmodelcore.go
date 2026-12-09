@@ -1,12 +1,11 @@
 package dmodelcore
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"reflect"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"valluvapp/common"
 	"valluvapp/core"
@@ -57,22 +56,17 @@ type HasOLAPSpec = shared.HasOLAPSpec
 
 var HASOLAPSPEC_TYPE = shared.HASOLAPSPEC_TYPE
 
+type HasAccessControl = shared.HasAccessControl
+
+var HASACCESSCONTROL_TYPE = shared.HASACCESSCONTROL_TYPE
+
+type EntityAccessControl = shared.EntityAccessControl
+
 const MAX_READ_ONLY_VIRTUAL_FIELDS = shared.MAX_READ_ONLY_VIRTUAL_FIELDS
 const MAX_SEARCH_PARAMS = shared.MAX_SEARCH_PARAMS
 
 type HasEffective = shared.HasEffective
 type Effective = shared.Effective
-
-func getExportedFieldNames(t reflect.Type) []string {
-	var names []string
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.IsExported() {
-			names = append(names, f.Name)
-		}
-	}
-	return names
-}
 
 func GetCreatableFields() []string {
 	return getExportedFieldNames(reflect.TypeFor[Creatable]())
@@ -286,47 +280,6 @@ func WithRows(rows *sql.Rows, table *Table) ([]any, core.Err) {
 	return results, nil
 }
 
-func instantiateTarget(val reflect.Value, target reflect.Value) reflect.Value {
-	var dbId uint64
-	if val.CanUint() {
-		dbId = val.Uint()
-	} else if val.CanInt() {
-		dbId = uint64(val.Int())
-	} else if val.Kind() == reflect.Slice && val.Type().Elem().Kind() == reflect.Uint8 {
-		if parsed, err := strconv.ParseUint(string(val.Bytes()), 10, 64); err == nil {
-			dbId = parsed
-		}
-	} else if val.Kind() == reflect.String {
-		if parsed, err := strconv.ParseUint(val.String(), 10, 64); err == nil {
-			dbId = parsed
-		}
-	}
-
-	if target.IsValid() && target.Kind() == reflect.Pointer {
-		if target.IsNil() && target.CanSet() {
-			target.Set(reflect.New(target.Type().Elem()))
-		}
-		target = target.Elem()
-	}
-
-	if target.IsValid() {
-		if target.Kind() == reflect.Struct {
-			if idField := target.FieldByName(core.ID_ATTR_NAME); idField.IsValid() && idField.CanSet() {
-				idField.SetUint(dbId)
-			}
-		} else if target.CanSet() {
-			// functionally dead code and never reachable as the if check
-			// for any isFK should always point to a struct
-			if target.CanUint() {
-				target.SetUint(dbId)
-			} else if target.CanInt() {
-				target.SetInt(int64(dbId))
-			}
-		}
-	}
-	return target
-}
-
 // TypedWithRow maps a sql.Row (or equivalent) directly into the entity's db-tagged fields.
 func TypedWithRow[T any](scanner Scanner, columns []string) Option[T] {
 	return func(obj *T) core.Err {
@@ -357,11 +310,6 @@ func TypedWithRow[T any](scanner Scanner, columns []string) Option[T] {
 	}
 }
 
-var (
-	schemaSyncMu sync.Mutex
-	syncedModels = make(map[string]bool)
-)
-
 // EnsureModelSchemasRegistered materializes any domain model schemas that were registered
 // via shared.RegisterModelTypes() into the dmodelcore Schema registry.
 func EnsureModelSchemasRegistered() {
@@ -372,13 +320,18 @@ func EnsureModelSchemasRegistered() {
 	schemaSyncMu.Lock()
 	defer schemaSyncMu.Unlock()
 
+	var regCtx context.Context = context.Background()
+	if core.GetSysMnemonic() != "" {
+		regCtx = core.GetSysContext()
+	}
+
 	registerOne := func(reg shared.ModelRegistration) {
 		s, cerr := RegisterDataModel(reg.ModelName)
 		if cerr != nil {
 			panic(fmt.Sprintf("model registration failed for %s: %v", reg.ModelName, cerr))
 		}
 		if s != nil {
-			if err := s.RegisterTypes(core.GetSysContext(), reg.RootTypes...); err != nil {
+			if err := s.RegisterTypes(regCtx, reg.RootTypes...); err != nil {
 				panic(fmt.Sprintf("schema type registration failed for %s: %v", reg.ModelName, err))
 			}
 		}
@@ -504,6 +457,20 @@ func CloneDeep(ts *Table) *Table {
 	if ts.VirtualFields != nil {
 		clone.VirtualFields = make([]ReadOnlyVirtualField, len(ts.VirtualFields))
 		copy(clone.VirtualFields, ts.VirtualFields)
+	}
+
+	// Deep copy AccessControl
+	if ts.AccessControl != nil {
+		acCopy := *ts.AccessControl
+		if ts.AccessControl.SafeFields != nil {
+			acCopy.SafeFields = make([]string, len(ts.AccessControl.SafeFields))
+			copy(acCopy.SafeFields, ts.AccessControl.SafeFields)
+		}
+		if ts.AccessControl.Grantable != nil {
+			g := *ts.AccessControl.Grantable
+			acCopy.Grantable = &g
+		}
+		clone.AccessControl = &acCopy
 	}
 
 	return clone

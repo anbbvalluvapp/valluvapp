@@ -46,6 +46,7 @@ web_modules/
 dist/
 dist-app/
 dist-admin/
+dist-self/
 build/
 out/
 .next/
@@ -171,7 +172,7 @@ runtime
 runtime/
 **/runtime
 **/runtime/
-zexec/runtime/
+certs/
 scratch/
 **/scratch/
 .claude/
@@ -183,10 +184,6 @@ valluvapp
 ddls/
 **/ddls/
 .vscode/settings.json
-
-# Tenant hook deployment artifacts under tenants/deployments/
-tenants/deployments/
-tenants/*/*
-!tenants/*/*/
-!tenants/*/*.*
-tenants/*/*.exe
+SCRATCHPAD.txt
+feedback/
+**/valluvapp.pdf

@@ -9,8 +9,10 @@ import {
     isRecordDeactivated,
     getRecordDeactivatedOn,
     ATTACHMENT,
+    SERVICE_REQUEST,
     getLinkedToSpec,
-    getFileMimeType
+    getFileMimeType,
+    canEntityAction
 } from '../services/entityMetadata.js';
 
 export default function InlineRelationsView({
@@ -26,7 +28,9 @@ export default function InlineRelationsView({
     onRaiseRequest,
     onAttachmentAdded
 }) {
-    const { t, formatDate, formatNumber } = useI18n();
+    const { t, formatDate, formatNumber, resolveGridLabel, formatGridValue } = useI18n();
+    const canUploadAttachment = canEntityAction(ATTACHMENT, 'CREATE');
+    const canCreateServiceRequest = canEntityAction(SERVICE_REQUEST, 'CREATE');
     const [activeRelKey, setActiveRelKey] = useState(() => relations[0]?.key || '');
     const [uploading, setUploading] = useState(false);
     const fileInputRef = useRef(null);
@@ -378,7 +382,11 @@ export default function InlineRelationsView({
         }
 
         if (lower.includes('date') || lower.includes('dob') || (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val))) {
-            return <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{formatDate(val)}</span>;
+            return <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{formatGridValue(val, 'date')}</span>;
+        }
+
+        if (typeof val === 'number') {
+            return formatGridValue(val, 'float64');
         }
 
         return String(val);
@@ -413,7 +421,7 @@ export default function InlineRelationsView({
 
                 {/* Right-aligned action buttons */}
                 <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px', paddingRight: '6px' }}>
-                    {isAttachmentRel && (
+                    {isAttachmentRel && canUploadAttachment && (
                         <>
                             <input
                                 type="file"
@@ -435,7 +443,7 @@ export default function InlineRelationsView({
                             </button>
                         </>
                     )}
-                    {isServiceRequestRel && onRaiseRequest && (
+                    {isServiceRequestRel && onRaiseRequest && canCreateServiceRequest && (
                         <button
                             type="button"
                             className="btn-action-sm"
@@ -456,7 +464,7 @@ export default function InlineRelationsView({
                 {(!currentRel?.records || currentRel.records.length === 0) ? (
                     <div className="empty-state-box">
                         <div>No {currentRel?.label || 'related'} records linked to this {entity || 'object'}.</div>
-                        {isAttachmentRel && (
+                        {isAttachmentRel && canUploadAttachment && (
                             <div style={{ marginTop: '0.75rem' }}>
                                 <button
                                     type="button"
@@ -469,7 +477,7 @@ export default function InlineRelationsView({
                                 </button>
                             </div>
                         )}
-                        {isServiceRequestRel && onRaiseRequest && (
+                        {isServiceRequestRel && onRaiseRequest && canCreateServiceRequest && (
                             <div style={{ marginTop: '0.75rem' }}>
                                 <button
                                     type="button"
@@ -486,11 +494,21 @@ export default function InlineRelationsView({
                         <table className="dynamic-table rel-table">
                             <thead>
                                 <tr>
-                                    {columns.map(col => (
-                                        <th key={col} style={{ whiteSpace: 'nowrap' }}>
-                                            {col.includes('.') ? `${formatFieldLabel(col.split('.')[0])}: ${formatFieldLabel(col.split('.')[1])}` : formatFieldLabel(col)}
-                                        </th>
-                                    ))}
+                                    {columns.map(col => {
+                                        const relTarget = currentRel?.targetTypeName || currentRel?.key || '';
+                                        const relSchema = getCachedTableSchema(relTarget);
+                                        const relPrefix = relSchema?.typeName?.includes('.')
+                                            ? relSchema.typeName.split('.')[0].replace(/model$/i, '') + '.' + relSchema.typeName.split('.').pop()
+                                            : '';
+                                        const label = col.includes('.')
+                                            ? `${resolveGridLabel(col.split('.')[0], col.split('.')[0])}: ${resolveGridLabel(col.split('.')[1], col.split('.')[1])}`
+                                            : resolveGridLabel(relPrefix ? `${relPrefix}.${col}` : col, col);
+                                        return (
+                                            <th key={col} style={{ whiteSpace: 'nowrap' }}>
+                                                {label}
+                                            </th>
+                                        );
+                                    })}
                                 </tr>
                             </thead>
                             <tbody>

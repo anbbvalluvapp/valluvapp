@@ -2,6 +2,7 @@
 package modbase
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -22,15 +23,72 @@ import (
 	"valluvapp/shared"
 )
 
+func normalizeDateFields(schema *dmodelcore.Schema, table *dmodelcore.Table, raw any) {
+	if table == nil || raw == nil {
+		return
+	}
+	if rawSlice, ok := raw.([]any); ok {
+		for _, item := range rawSlice {
+			normalizeDateFields(schema, table, item)
+		}
+		return
+	}
+	rawMap, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+
+	// 1. Normalize temporal columns on current table
+	for _, col := range table.Columns {
+		if col.Temporality != dmodelcore.Date && col.Temporality != dmodelcore.DateTime && col.Temporality != dmodelcore.Timestamp {
+			continue
+		}
+		for k, v := range rawMap {
+			if strings.EqualFold(k, col.FieldName) {
+				if s, isStr := v.(string); isStr && len(s) == 10 && s[4] == '-' && s[7] == '-' {
+					rawMap[k] = s + "T00:00:00Z"
+				}
+				break
+			}
+		}
+	}
+
+	// 2. Recurse into relations
+	if schema == nil {
+		return
+	}
+	for _, rel := range table.Relations {
+		for k, childRaw := range rawMap {
+			if strings.EqualFold(k, rel.FieldName) {
+				targetTable := schema.GetTableForType(context.Background(), rel.RelatedToType)
+				if targetTable != nil {
+					normalizeDateFields(schema, targetTable, childRaw)
+				}
+				break
+			}
+		}
+	}
+}
+
 func (p *Pipeline) verifyContext(ctx context.Context, req *modules.Request) (context.Context, *modules.Response) {
+	if p == nil || p.Module == nil || req == nil {
+		return ctx, modules.CreateResponse(http.StatusInternalServerError,
+			core.AsErr(core.ErrSystem, "invalid pipeline context or request"))
+	}
 	path := strings.Trim(strings.ToLower(req.Path), "/")
 	if p.Module.IsTenant(path) {
 		// Reading, creating, updating or deactivating the Tenant record itself
 		// is a system-level operation and must never be gated by that same
 		// tenant's own active/window state - otherwise an expired or
 		// deactivated tenant could never be loaded in order to fix it.
-		// coremodel.TenantKey is deliberately not set here: enforceSpecBoundaries
-		// exempts the Tenant table from tenant-scoping, so it's never needed.
+		// Preserve any non-system caller mnemonic before swapping TenantConfig so
+		// direct in-process callers cannot accidentally elevate to isSystem = true.
+		if _, hasMnemonic := core.GetTenantMnemonic(ctx); !hasMnemonic {
+			if origCfg, ok := core.GetTenantConfig(ctx); ok && strings.TrimSpace(origCfg.Mnemonic) != "" &&
+				!strings.HasPrefix(strings.ToLower(strings.TrimSpace(origCfg.Mnemonic)), "sys") {
+				ctx = core.WithTenantMnemonic(ctx, origCfg.Mnemonic)
+			}
+		}
 		return core.WithTenantConfig(ctx, core.GetSysContext().GetConfig()), nil
 	}
 	if _, ok := core.GetTenantConfig(ctx); !ok {
@@ -38,6 +96,207 @@ func (p *Pipeline) verifyContext(ctx context.Context, req *modules.Request) (con
 			core.AsErr(core.ErrInvalidMnemonic, path))
 	}
 	return ctx, nil
+}
+
+func (p *Pipeline) authorizeLibraryRequest(ctx context.Context, req *modules.Request) core.Err {
+	if req == nil {
+		return nil
+	}
+	cleanPath := strings.Trim(req.Path, "/")
+	switch req.Method {
+	case http.MethodGet:
+		rest := strings.TrimSpace(strings.TrimPrefix(cleanPath, shared.PathLibrary))
+		rest = strings.TrimPrefix(rest, "/")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+			return nil
+		}
+		expanded := p.resolveShorthand(parts[0])
+		var targetTable *dmodelcore.Table
+		if schema := p.Module.GetSchema(); schema != nil {
+			if t, ok := schema.GetTableForName(expanded); ok {
+				targetTable = t
+			}
+		}
+		if targetTable == nil {
+			if _, _, t, cerr := modules.ResolveForName(expanded); cerr == nil {
+				targetTable = t
+			}
+		}
+		if targetTable != nil {
+			mod, ent := modules.ResolveTableAuthzTarget(targetTable, "")
+			return modules.Authorize(ctx, mod, ent, modules.ActionRead)
+		}
+	case http.MethodPost:
+		if len(bytes.TrimSpace(req.Body)) == 0 {
+			return nil
+		}
+		var spec map[string]any
+		if err := json.Unmarshal(req.Body, &spec); err != nil {
+			return nil
+		}
+		for alias, nodeVal := range spec {
+			switch alias {
+			case shared.ParamPage, shared.ParamPageSize, shared.ParamPageSizeCamel, shared.ParamLimit, shared.ParamStartingRow, shared.ParamStartingRowCamel, shared.ParamOffset, shared.ParamSort, shared.ParamIncludeDeletedSnake, shared.ParamIncludeDeleted:
+				continue
+			}
+			if cerr := p.authorizeSpecNode(ctx, nodeVal); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) authorizeSpecNode(ctx context.Context, nodeVal any) core.Err {
+	node, ok := nodeVal.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if typeName, ok := node[shared.QueryKeyType].(string); ok && strings.TrimSpace(typeName) != "" {
+		if _, _, table, cerr := modules.ResolveForName(typeName); cerr == nil && table != nil {
+			modName, entName := modules.ResolveTableAuthzTarget(table, "")
+			if aerr := modules.Authorize(ctx, modName, entName, modules.ActionRead); aerr != nil {
+				return aerr
+			}
+		}
+	}
+	if joins, ok := node[shared.QueryKeyJoins].(map[string]any); ok {
+		for _, joinVal := range joins {
+			if cerr := p.authorizeSpecNode(ctx, joinVal); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	if whereMap, ok := node[shared.QueryKeyWhere].(map[string]any); ok {
+		if cerr := p.authorizeWhereSubqueries(ctx, whereMap); cerr != nil {
+			return cerr
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) authorizeWhereSubqueries(ctx context.Context, whereMap map[string]any) core.Err {
+	for _, listKey := range []string{shared.QueryKeyAnd, shared.QueryKeyOr} {
+		if list, ok := whereMap[listKey].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if cerr := p.authorizeWhereSubqueries(ctx, m); cerr != nil {
+						return cerr
+					}
+				}
+			}
+		}
+	}
+	if subqMap, ok := whereMap[shared.QueryKeySubquery].(map[string]any); ok {
+		for sqAlias, sqVal := range subqMap {
+			if sqAlias == shared.QueryKeyRoot {
+				if _, isStr := sqVal.(string); isStr {
+					continue
+				}
+			}
+			if cerr := p.authorizeSpecNode(ctx, sqVal); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) authorizeSegments(ctx context.Context, req *modules.Request, segments []Segment, payload any) core.Err {
+	if req == nil || len(segments) == 0 {
+		return nil
+	}
+	leafIdx := len(segments) - 1
+	switch req.Method {
+	case http.MethodGet:
+		for _, seg := range segments {
+			if seg.Table == nil {
+				continue
+			}
+			mod, ent := modules.ResolveTableAuthzTarget(seg.Table, "")
+			if cerr := modules.Authorize(ctx, mod, ent, modules.ActionRead); cerr != nil {
+				return cerr
+			}
+		}
+	case http.MethodDelete:
+		for i := 0; i < leafIdx; i++ {
+			if segments[i].Table == nil {
+				continue
+			}
+			mod, ent := modules.ResolveTableAuthzTarget(segments[i].Table, "")
+			if cerr := modules.Authorize(ctx, mod, ent, modules.ActionRead); cerr != nil {
+				return cerr
+			}
+		}
+		leaf := segments[leafIdx]
+		if leaf.Table != nil {
+			if leaf.Relation != nil && leaf.Relation.RelType == dmodelcore.ManyToMany && leafIdx >= 1 && segments[leafIdx-1].Table != nil {
+				pMod, pEnt := modules.ResolveTableAuthzTarget(segments[leafIdx-1].Table, "")
+				if cerr := modules.Authorize(ctx, pMod, pEnt, modules.ActionUpdate); cerr != nil {
+					return cerr
+				}
+				lMod, lEnt := modules.ResolveTableAuthzTarget(leaf.Table, "")
+				return modules.Authorize(ctx, lMod, lEnt, modules.ActionRead)
+			}
+			mod, ent := modules.ResolveTableAuthzTarget(leaf.Table, "")
+			return modules.Authorize(ctx, mod, ent, modules.ActionDelete)
+		}
+	case http.MethodPost:
+		for i := 0; i < leafIdx; i++ {
+			if segments[i].Table == nil {
+				continue
+			}
+			mod, ent := modules.ResolveTableAuthzTarget(segments[i].Table, "")
+			if cerr := modules.Authorize(ctx, mod, ent, modules.ActionRead); cerr != nil {
+				return cerr
+			}
+		}
+		leaf := segments[leafIdx]
+		if leaf.Table == nil || payload == nil {
+			return nil
+		}
+		needCreate, needUpdate := false, false
+		inspectItem := func(item any) {
+			if ent, ok := item.(core.EntityType); ok {
+				if ent.GetId() == 0 {
+					needCreate = true
+				} else {
+					needUpdate = true
+				}
+			}
+		}
+		val := reflect.ValueOf(payload)
+		if val.Kind() == reflect.Pointer {
+			if val.Elem().Kind() == reflect.Slice {
+				val = val.Elem()
+			}
+		}
+		if val.Kind() == reflect.Slice {
+			for i := 0; i < val.Len(); i++ {
+				elem := val.Index(i)
+				if elem.Kind() == reflect.Pointer && !elem.IsNil() {
+					inspectItem(elem.Interface())
+				} else if elem.CanAddr() {
+					inspectItem(elem.Addr().Interface())
+				}
+			}
+		} else {
+			inspectItem(payload)
+		}
+		mod, ent := modules.ResolveTableAuthzTarget(leaf.Table, "")
+		if needCreate {
+			if cerr := modules.Authorize(ctx, mod, ent, modules.ActionCreate); cerr != nil {
+				return cerr
+			}
+		}
+		if needUpdate {
+			if cerr := modules.Authorize(ctx, mod, ent, modules.ActionUpdate); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return nil
 }
 
 func (p *Pipeline) buildFinalResponse(data any) *modules.Response {
@@ -1101,12 +1360,34 @@ func (p *Pipeline) resolveExistingEntityIDByUniqueKeyDepth(ctx context.Context, 
 }
 
 func (p *Pipeline) processOtherRelations(ctx context.Context, table *dmodelcore.Table, entity any, dbctx *persistence.DBContext, tx *sql.Tx, visited map[any]bool, includeDeleted bool) core.Err {
+	parentPresence := p.getPresence(ctx, entity)
 	for _, rel := range table.Relations {
 		if rel.RelType != dmodelcore.HasMany && rel.RelType != dmodelcore.ManyToMany && rel.RelType != dmodelcore.LinkedTo {
 			continue
 		}
 
 		relateds := p.sliceRelationValues(entity, rel.FieldName)
+		if rel.RelType == dmodelcore.ManyToMany {
+			m2mPresent := parentPresence != nil && parentPresence.fields != nil && parentPresence.hasField(rel.FieldName)
+			if !m2mPresent && len(relateds) == 0 {
+				continue
+			}
+			modName, entName := modules.ResolveTableAuthzTarget(table, "")
+			if aerr := modules.Authorize(ctx, modName, entName, modules.ActionUpdate); aerr != nil {
+				return aerr
+			}
+			var targetTable *dmodelcore.Table
+			if rel.RelatedToType != nil {
+				_, targetTable, _ = dmodelcore.ResolveForName(dmodelcore.FullTableName(rel.TargetSchema, rel.RelatedToType.Name()))
+			}
+			tMod, tEnt := rel.TargetSchema, rel.TargetTypeName
+			if targetTable != nil {
+				tMod, tEnt = modules.ResolveTableAuthzTarget(targetTable, rel.TargetSchema)
+			}
+			if aerr := modules.Authorize(ctx, tMod, tEnt, modules.ActionRead); aerr != nil {
+				return aerr
+			}
+		}
 		activeLinkedIds := make(map[uint64]bool)
 
 		for _, child := range relateds {
@@ -1358,6 +1639,10 @@ func (p *Pipeline) persistSingleEntity(
 	}
 	// PK zero/unset -> this entity has never been persisted.
 	if !pkField.IsValid() || pkField.IsZero() {
+		modName, entName := modules.ResolveTableAuthzTarget(table, "")
+		if aerr := modules.Authorize(ctx, modName, entName, modules.ActionCreate); aerr != nil {
+			return aerr
+		}
 		p.initializeNewEntity(ctx, entity)
 		if cerr := p.runEntityHook(ctx, shared.MilestoneBeforeCreate, table, entity, nil); cerr != nil {
 			return cerr
@@ -1447,6 +1732,16 @@ func (p *Pipeline) persistSingleEntity(
 		}
 	}
 
+	modName, entName := modules.ResolveTableAuthzTarget(table, "")
+	preDiff := schema.NewTracker(ctx, before).Diff(ctx, schema, entity)
+	updateAuthorized := false
+	if p.hasGenuineChanges(preDiff, entity) {
+		if aerr := modules.Authorize(ctx, modName, entName, modules.ActionUpdate); aerr != nil {
+			return aerr
+		}
+		updateAuthorized = true
+	}
+
 	if cerr := p.runEntityHook(ctx, shared.MilestoneBeforeUpdate, table, entity, before); cerr != nil {
 		return cerr
 	}
@@ -1457,6 +1752,11 @@ func (p *Pipeline) persistSingleEntity(
 	previewDiff := tracker.Diff(ctx, schema, entity)
 	if !p.hasGenuineChanges(previewDiff, entity) {
 		return nil
+	}
+	if !updateAuthorized {
+		if aerr := modules.Authorize(ctx, modName, entName, modules.ActionUpdate); aerr != nil {
+			return aerr
+		}
 	}
 	if p.resolvePersistOperation(entity, before) == persistSoftDelete {
 		return core.AsErr(ErrMethodNotSupported, "soft-delete via POST with Active=false is not allowed; use HTTP DELETE")
@@ -1874,7 +2174,14 @@ func (p *Pipeline) executeCRUDChain(
 				rows = []any{result}
 			}
 			if len(rows) > 0 {
-				if herr := dbctx.Engine.HydrateEntities(ctx, dbctx.DB, p.Module.GetSchema(), leaf.Table, rows, req.HydrateDepth); herr != nil {
+				allowRead := func(target *dmodelcore.Table) bool {
+					if target == nil {
+						return false
+					}
+					mod, ent := modules.ResolveTableAuthzTarget(target, "")
+					return modules.Authorize(ctx, mod, ent, modules.ActionRead) == nil
+				}
+				if herr := dbctx.Engine.HydrateEntitiesWithGuard(ctx, dbctx.DB, p.Module.GetSchema(), leaf.Table, rows, req.HydrateDepth, allowRead); herr != nil {
 					return nil, http.StatusInternalServerError, core.AsErr(ErrExecutionFail, herr)
 				}
 			}
@@ -2116,11 +2423,15 @@ func (p *Pipeline) enforceNodeBoundaries(
 	if !ok {
 		return nil
 	}
-	if typeName, ok := node["type"].(string); ok && typeName != "" {
+	if typeName, ok := node[shared.QueryKeyType].(string); ok && typeName != "" {
 		_, _, table, cerr := modules.ResolveForName(typeName)
 		if cerr != nil || table == nil {
 			return core.AsErr(persistence.ErrPredicateCompileFail,
 				fmt.Sprintf("alias %q: could not resolve entity type %q", alias, typeName))
+		}
+		modName, entName := modules.ResolveTableAuthzTarget(table, "")
+		if aerr := modules.Authorize(ctx, modName, entName, modules.ActionRead); aerr != nil {
+			return aerr
 		}
 		if strings.EqualFold(table.FullTableName(), "core.tenant") {
 			callerMnemonic, hasCallerMnemonic := core.GetTenantMnemonic(ctx)
@@ -2152,13 +2463,10 @@ func (p *Pipeline) enforceNodeBoundaries(
 				}
 			}
 		}
-		if true { // direct queries on core.tenant handled above
-
-		}
 		var andClauses []any
 		// 1. Preserve existing predicates
-		if existingWhere, ok := node["where"].(map[string]any); ok && len(existingWhere) > 0 {
-			if existingAnd, isAnd := existingWhere["and"].([]any); isAnd {
+		if existingWhere, ok := node[shared.QueryKeyWhere].(map[string]any); ok && len(existingWhere) > 0 {
+			if existingAnd, isAnd := existingWhere[shared.QueryKeyAnd].([]any); isAnd {
 				andClauses = append(andClauses, existingAnd...)
 			} else {
 				andClauses = append(andClauses, existingWhere)
@@ -2171,7 +2479,7 @@ func (p *Pipeline) enforceNodeBoundaries(
 			}
 			if col, tenantColFound := table.GetTenantCol(); tenantColFound {
 				andClauses = append(andClauses, map[string]any{
-					"op": "eq", "field": col.FieldName, "value": tenantEntity.GetId(),
+					shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: col.FieldName, shared.QueryKeyValue: tenantEntity.GetId(),
 				})
 			} else {
 				return core.AsErr(persistence.ErrPredicateCompileFail,
@@ -2186,25 +2494,25 @@ func (p *Pipeline) enforceNodeBoundaries(
 				activeAttr := deletable.GetActiveAttrName()
 				if !hasExplicitActiveFilter(andClauses, alias, activeAttr) {
 					andClauses = append(andClauses, map[string]any{
-						"op": "eq", "field": activeAttr, "value": true,
+						shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: activeAttr, shared.QueryKeyValue: true,
 					})
 				}
 			}
 		}
 		if len(andClauses) > 0 {
-			node["where"] = map[string]any{"and": andClauses}
+			node[shared.QueryKeyWhere] = map[string]any{shared.QueryKeyAnd: andClauses}
 		}
 	}
 	// 4. Recurse into every joined entity, however deep, so boundaries reach the whole
 	// query graph rather than only the alias the caller named at the top level.
-	if joins, ok := node["joins"].(map[string]any); ok {
+	if joins, ok := node[shared.QueryKeyJoins].(map[string]any); ok {
 		for joinAlias, joinVal := range joins {
 			if err := p.enforceNodeBoundaries(ctx, joinAlias, joinVal, tenantEntity, hasTenant, includeDeleted); err != nil {
 				return err
 			}
 		}
 	}
-	if whereMap, ok := node["where"].(map[string]any); ok {
+	if whereMap, ok := node[shared.QueryKeyWhere].(map[string]any); ok {
 		if err := p.enforceWhereSubqueryBoundaries(ctx, whereMap, tenantEntity, hasTenant, includeDeleted); err != nil {
 			return err
 		}
@@ -2219,7 +2527,7 @@ func (p *Pipeline) enforceWhereSubqueryBoundaries(
 	hasTenant bool,
 	includeDeleted bool,
 ) core.Err {
-	if andList, ok := whereMap["and"].([]any); ok {
+	if andList, ok := whereMap[shared.QueryKeyAnd].([]any); ok {
 		for _, item := range andList {
 			if childMap, ok := item.(map[string]any); ok {
 				if err := p.enforceWhereSubqueryBoundaries(ctx, childMap, tenantEntity, hasTenant, includeDeleted); err != nil {
@@ -2228,7 +2536,7 @@ func (p *Pipeline) enforceWhereSubqueryBoundaries(
 			}
 		}
 	}
-	if orList, ok := whereMap["or"].([]any); ok {
+	if orList, ok := whereMap[shared.QueryKeyOr].([]any); ok {
 		for _, item := range orList {
 			if childMap, ok := item.(map[string]any); ok {
 				if err := p.enforceWhereSubqueryBoundaries(ctx, childMap, tenantEntity, hasTenant, includeDeleted); err != nil {
@@ -2237,9 +2545,9 @@ func (p *Pipeline) enforceWhereSubqueryBoundaries(
 			}
 		}
 	}
-	if subqMap, ok := whereMap["subquery"].(map[string]any); ok {
+	if subqMap, ok := whereMap[shared.QueryKeySubquery].(map[string]any); ok {
 		for sqAlias, sqVal := range subqMap {
-			if sqAlias == "root" {
+			if sqAlias == shared.QueryKeyRoot {
 				if _, isStr := sqVal.(string); isStr {
 					continue
 				}
@@ -2269,7 +2577,7 @@ func (p *Pipeline) gateTenantNodeAccess(node map[string]any, callerMnemonic stri
 	if node == nil {
 		return nil
 	}
-	where, _ := node["where"].(map[string]any)
+	where, _ := node[shared.QueryKeyWhere].(map[string]any)
 	hasExplicitMnemonic := false
 	if where != nil {
 		if err := checkCrossTenantPredicates(where, callerMnemonic, tenantEntity, &hasExplicitMnemonic); err != nil {
@@ -2278,7 +2586,7 @@ func (p *Pipeline) gateTenantNodeAccess(node map[string]any, callerMnemonic stri
 	}
 	var andClauses []any
 	if where != nil {
-		if existingAnd, ok := where["and"].([]any); ok {
+		if existingAnd, ok := where[shared.QueryKeyAnd].([]any); ok {
 			andClauses = append(andClauses, existingAnd...)
 		} else if len(where) > 0 {
 			andClauses = append(andClauses, where)
@@ -2286,25 +2594,25 @@ func (p *Pipeline) gateTenantNodeAccess(node map[string]any, callerMnemonic stri
 	}
 	if !hasExplicitMnemonic {
 		andClauses = append(andClauses, map[string]any{
-			"op": "eq", "field": "Mnemonic", "value": callerMnemonic,
+			shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: core.MNEMONIC_ATTR_NAME, shared.QueryKeyValue: callerMnemonic,
 		})
 	}
 	now := time.Now().UTC()
 	andClauses = append(andClauses,
 		map[string]any{
-			"or": []any{
-				map[string]any{"op": "isnull", "field": "Since"},
-				map[string]any{"op": "lte", "field": "Since", "value": now},
+			shared.QueryKeyOr: []any{
+				map[string]any{shared.QueryKeyOp: string(shared.OpIsNull), shared.QueryKeyField: core.SINCE_ATTR_NAME},
+				map[string]any{shared.QueryKeyOp: string(shared.OpLte), shared.QueryKeyField: core.SINCE_ATTR_NAME, shared.QueryKeyValue: now},
 			},
 		},
 		map[string]any{
-			"or": []any{
-				map[string]any{"op": "isnull", "field": "Till"},
-				map[string]any{"op": "gte", "field": "Till", "value": now},
+			shared.QueryKeyOr: []any{
+				map[string]any{shared.QueryKeyOp: string(shared.OpIsNull), shared.QueryKeyField: core.TILL_ATTR_NAME},
+				map[string]any{shared.QueryKeyOp: string(shared.OpGte), shared.QueryKeyField: core.TILL_ATTR_NAME, shared.QueryKeyValue: now},
 			},
 		},
 	)
-	node["where"] = map[string]any{"and": andClauses}
+	node[shared.QueryKeyWhere] = map[string]any{shared.QueryKeyAnd: andClauses}
 	return nil
 }
 
@@ -2312,7 +2620,7 @@ func checkCrossTenantPredicates(m map[string]any, callerMnemonic string, tenantE
 	if m == nil {
 		return nil
 	}
-	if andList, ok := m["and"].([]any); ok {
+	if andList, ok := m[shared.QueryKeyAnd].([]any); ok {
 		for _, item := range andList {
 			if childMap, ok := item.(map[string]any); ok {
 				if err := checkCrossTenantPredicates(childMap, callerMnemonic, tenantEntity, hasExplicitMnemonic); err != nil {
@@ -2321,7 +2629,7 @@ func checkCrossTenantPredicates(m map[string]any, callerMnemonic string, tenantE
 			}
 		}
 	}
-	if orList, ok := m["or"].([]any); ok {
+	if orList, ok := m[shared.QueryKeyOr].([]any); ok {
 		for _, item := range orList {
 			if childMap, ok := item.(map[string]any); ok {
 				if err := checkCrossTenantPredicates(childMap, callerMnemonic, tenantEntity, hasExplicitMnemonic); err != nil {
@@ -2330,7 +2638,7 @@ func checkCrossTenantPredicates(m map[string]any, callerMnemonic string, tenantE
 			}
 		}
 	}
-	field, _ := m["field"].(string)
+	field, _ := m[shared.QueryKeyField].(string)
 	field = strings.TrimSpace(field)
 	if strings.Contains(field, ".") {
 		parts := strings.SplitN(field, ".", 2)
@@ -2338,14 +2646,14 @@ func checkCrossTenantPredicates(m map[string]any, callerMnemonic string, tenantE
 	}
 	if strings.EqualFold(field, "mnemonic") {
 		*hasExplicitMnemonic = true
-		val := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["value"])))
+		val := strings.ToLower(strings.TrimSpace(fmt.Sprint(m[shared.QueryKeyValue])))
 		if val != callerMnemonic {
 			return core.AsErr(common.ErrAuthentication, fmt.Sprintf("access denied: tenant %q cannot read tenant %q", callerMnemonic, val))
 		}
 	}
 	if strings.EqualFold(field, "id") && tenantEntity != nil && tenantEntity.GetId() > 0 {
 		*hasExplicitMnemonic = true
-		valStr := fmt.Sprint(m["value"])
+		valStr := fmt.Sprint(m[shared.QueryKeyValue])
 		if valStr != strconv.FormatUint(tenantEntity.GetId(), 10) {
 			return core.AsErr(common.ErrAuthentication, fmt.Sprintf("access denied: tenant %q cannot read tenant id %s", callerMnemonic, valStr))
 		}
@@ -2389,7 +2697,7 @@ func (p *Pipeline) fetchByIDWithQuerier(
 
 	var andNodes []any
 	andNodes = append(andNodes, map[string]any{
-		"op": "eq", "field": pkField, "value": id,
+		shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: pkField, shared.QueryKeyValue: id,
 	})
 
 	parentPred, err := p.buildParentPredicate(parentEntity, parentTable, relation, table)
@@ -2401,10 +2709,10 @@ func (p *Pipeline) fetchByIDWithQuerier(
 	}
 
 	spec := map[string]any{
-		"root": map[string]any{
-			"type": table.Type.Name(),
-			"where": map[string]any{
-				"and": andNodes,
+		shared.QueryKeyRoot: map[string]any{
+			shared.QueryKeyType: table.Type.Name(),
+			shared.QueryKeyWhere: map[string]any{
+				shared.QueryKeyAnd: andNodes,
 			},
 		},
 	}
@@ -2418,7 +2726,7 @@ func (p *Pipeline) fetchByIDWithQuerier(
 		return nil, cerr
 	}
 
-	querySQL, args, err := dbCtx.Engine.BuildSearchQuery(dbCtx.Schema, "root", spec)
+	querySQL, args, err := dbCtx.Engine.BuildSearchQuery(dbCtx.Schema, shared.QueryKeyRoot, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -2503,7 +2811,7 @@ func (p *Pipeline) processCriteriaAndJoins(
 			continue
 		}
 
-		field, _ := pred["field"].(string)
+		field, _ := pred[shared.QueryKeyField].(string)
 		if !strings.Contains(field, ".") {
 			processedPredicates = append(processedPredicates, pred)
 			continue
@@ -2537,17 +2845,17 @@ func (p *Pipeline) processCriteriaAndJoins(
 
 			if joinMap == nil {
 				joinMap = map[string]any{
-					"type": targetTypeName,
+					shared.QueryKeyType: targetTypeName,
 				}
 				currJoins[lastJoinAlias] = joinMap
 			}
 
 			var nestedJoins map[string]any
-			if nj, ok := joinMap["joins"].(map[string]any); ok {
+			if nj, ok := joinMap[shared.QueryKeyJoins].(map[string]any); ok {
 				nestedJoins = nj
 			} else {
 				nestedJoins = make(map[string]any)
-				joinMap["joins"] = nestedJoins
+				joinMap[shared.QueryKeyJoins] = nestedJoins
 			}
 			currJoins = nestedJoins
 
@@ -2577,7 +2885,7 @@ func (p *Pipeline) processCriteriaAndJoins(
 			for k, v := range pred {
 				newPred[k] = v
 			}
-			newPred["field"] = lastJoinAlias + "." + targetField
+			newPred[shared.QueryKeyField] = lastJoinAlias + "." + targetField
 			processedPredicates = append(processedPredicates, newPred)
 		} else {
 			processedPredicates = append(processedPredicates, pred)
@@ -2621,25 +2929,22 @@ func (p *Pipeline) fetchByCriteria(
 
 	whereNode := make(map[string]any)
 	if len(processedPredicates) > 0 {
-		whereNode["and"] = processedPredicates
+		whereNode[shared.QueryKeyAnd] = processedPredicates
 	}
 
 	rootNode := map[string]any{
-		"type":  table.Type.Name(),
-		"where": whereNode,
+		shared.QueryKeyType:  table.Type.Name(),
+		shared.QueryKeyWhere: whereNode,
 	}
 	if len(rootJoins) > 0 {
-		rootNode["joins"] = rootJoins
+		rootNode[shared.QueryKeyJoins] = rootJoins
 	}
 
 	spec := map[string]any{
-		"root": rootNode,
+		shared.QueryKeyRoot: rootNode,
 	}
 
-	limitPerFetch := 200
-	if cfg, ok := core.GetTenantConfig(ctx); ok && cfg.LimitPerFetch > 0 {
-		limitPerFetch = cfg.LimitPerFetch
-	}
+	limitPerFetch := core.ResolveLimitPerFetch(ctx)
 
 	page := 1
 	pageSize := limitPerFetch
@@ -2651,25 +2956,25 @@ func (p *Pipeline) fetchByCriteria(
 	}
 
 	if pMap != nil {
-		if pVals, ok := pMap["page"]; ok && len(pVals) > 0 {
+		if pVals, ok := pMap[shared.ParamPage]; ok && len(pVals) > 0 {
 			if pNum, err := strconv.Atoi(pVals[0]); err == nil && pNum > 0 {
 				page = pNum
 			}
 		}
-		if psVals, ok := pMap["page_size"]; ok && len(psVals) > 0 {
+		if psVals, ok := pMap[shared.ParamPageSize]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 			}
-		} else if psVals, ok := pMap["pageSize"]; ok && len(psVals) > 0 {
+		} else if psVals, ok := pMap[shared.ParamPageSizeCamel]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 			}
-		} else if psVals, ok := pMap["limit"]; ok && len(psVals) > 0 {
+		} else if psVals, ok := pMap[shared.ParamLimit]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 			}
 		}
-		if sVals, ok := pMap["sort"]; ok && len(sVals) > 0 {
+		if sVals, ok := pMap[shared.ParamSort]; ok && len(sVals) > 0 {
 			sort = strings.TrimSpace(sVals[0])
 		}
 	}
@@ -2698,7 +3003,7 @@ func (p *Pipeline) executePagedSpecQuery(
 	}
 
 	// 1. Count Query
-	countSQL, countArgs, err := dbCtx.Engine.BuildSearchCountQuery(dbCtx.Schema, "root", spec)
+	countSQL, countArgs, err := dbCtx.Engine.BuildSearchCountQuery(dbCtx.Schema, shared.QueryKeyRoot, spec)
 	if err != nil {
 		return nil, core.AsErr(persistence.ErrPredicateCompileFail, "failed building search count query", err)
 	}
@@ -2710,7 +3015,7 @@ func (p *Pipeline) executePagedSpecQuery(
 
 	// 2. Window Query
 	offset := (page - 1) * pageSize
-	querySQL, args, err := dbCtx.Engine.BuildSearchWindowQuery(dbCtx.Schema, "root", spec, sort, pageSize, offset)
+	querySQL, args, err := dbCtx.Engine.BuildSearchWindowQuery(dbCtx.Schema, shared.QueryKeyRoot, spec, sort, pageSize, offset)
 	if err != nil {
 		return nil, core.AsErr(persistence.ErrPredicateCompileFail, "failed building search window query", err)
 	}
@@ -2785,10 +3090,7 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(ErrPayloadDecodeFail, "invalid JSON payload"))
 	}
 
-	limitPerFetch := 200
-	if cfg, ok := core.GetTenantConfig(ctx); ok && cfg.LimitPerFetch > 0 {
-		limitPerFetch = cfg.LimitPerFetch
-	}
+	limitPerFetch := core.ResolveLimitPerFetch(ctx)
 
 	page := 1
 	pageSize := limitPerFetch
@@ -2798,45 +3100,45 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 	includeDeleted := req.IncludeDeleted
 
 	if req.Params != nil {
-		if pVals, ok := req.Params["page"]; ok && len(pVals) > 0 {
+		if pVals, ok := req.Params[shared.ParamPage]; ok && len(pVals) > 0 {
 			if pNum, err := strconv.Atoi(pVals[0]); err == nil && pNum > 0 {
 				page = pNum
 				isPaged = true
 			}
 		}
-		if psVals, ok := req.Params["page_size"]; ok && len(psVals) > 0 {
+		if psVals, ok := req.Params[shared.ParamPageSize]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 				isPaged = true
 			}
-		} else if psVals, ok := req.Params["pageSize"]; ok && len(psVals) > 0 {
+		} else if psVals, ok := req.Params[shared.ParamPageSizeCamel]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 				isPaged = true
 			}
-		} else if psVals, ok := req.Params["limit"]; ok && len(psVals) > 0 {
+		} else if psVals, ok := req.Params[shared.ParamLimit]; ok && len(psVals) > 0 {
 			if psNum, err := strconv.Atoi(psVals[0]); err == nil && psNum > 0 {
 				pageSize = psNum
 				isPaged = true
 			}
 		}
-		if srVals, ok := req.Params["starting_row"]; ok && len(srVals) > 0 {
+		if srVals, ok := req.Params[shared.ParamStartingRow]; ok && len(srVals) > 0 {
 			if srNum, err := strconv.Atoi(srVals[0]); err == nil && srNum >= 0 {
 				startingRow = srNum
 				isPaged = true
 			}
-		} else if srVals, ok := req.Params["startingRow"]; ok && len(srVals) > 0 {
+		} else if srVals, ok := req.Params[shared.ParamStartingRowCamel]; ok && len(srVals) > 0 {
 			if srNum, err := strconv.Atoi(srVals[0]); err == nil && srNum >= 0 {
 				startingRow = srNum
 				isPaged = true
 			}
-		} else if srVals, ok := req.Params["offset"]; ok && len(srVals) > 0 {
+		} else if srVals, ok := req.Params[shared.ParamOffset]; ok && len(srVals) > 0 {
 			if srNum, err := strconv.Atoi(srVals[0]); err == nil && srNum >= 0 {
 				startingRow = srNum
 				isPaged = true
 			}
 		}
-		if sVals, ok := req.Params["sort"]; ok && len(sVals) > 0 {
+		if sVals, ok := req.Params[shared.ParamSort]; ok && len(sVals) > 0 {
 			sort = strings.TrimSpace(sVals[0])
 		}
 	}
@@ -2844,32 +3146,32 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 	spec := make(map[string]any)
 	for k, v := range rawSpec {
 		switch k {
-		case "page":
+		case shared.ParamPage:
 			isPaged = true
 			if pf, ok := v.(float64); ok && pf > 0 {
 				page = int(pf)
 			} else if pi, ok := v.(int); ok && pi > 0 {
 				page = pi
 			}
-		case "page_size", "pageSize", "limit":
+		case shared.ParamPageSize, shared.ParamPageSizeCamel, shared.ParamLimit:
 			isPaged = true
 			if psf, ok := v.(float64); ok && psf > 0 {
 				pageSize = int(psf)
 			} else if psi, ok := v.(int); ok && psi > 0 {
 				pageSize = psi
 			}
-		case "starting_row", "startingRow", "offset":
+		case shared.ParamStartingRow, shared.ParamStartingRowCamel, shared.ParamOffset:
 			isPaged = true
 			if srf, ok := v.(float64); ok && srf >= 0 {
 				startingRow = int(srf)
 			} else if sri, ok := v.(int); ok && sri >= 0 {
 				startingRow = sri
 			}
-		case "sort":
+		case shared.ParamSort:
 			if s, ok := v.(string); ok {
 				sort = strings.TrimSpace(s)
 			}
-		case "include_deleted", "includeDeleted":
+		case shared.ParamIncludeDeletedSnake, shared.ParamIncludeDeleted:
 			if b, ok := v.(bool); ok {
 				includeDeleted = b
 			} else if s, ok := v.(string); ok {
@@ -2895,12 +3197,13 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 
 	var sql string
 	var args []any
+	var compiledCols []shared.GridColumn
 	var err error
 	var totalRecords int64
 
 	if isPaged {
 		// 1. Count query
-		countSQL, countArgs, cerr := dbCtx.Engine.BuildSearchCountQuery(dbCtx.Schema, "root", spec)
+		countSQL, countArgs, cerr := dbCtx.Engine.BuildSearchCountQuery(dbCtx.Schema, shared.QueryKeyRoot, spec)
 		if cerr != nil {
 			return modules.CreateResponse(http.StatusBadRequest, cerr)
 		}
@@ -2915,10 +3218,10 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 			offset = startingRow
 			page = (offset / pageSize) + 1
 		}
-		sql, args, err = dbCtx.Engine.BuildSearchWindowQuery(dbCtx.Schema, "root", spec, sort, pageSize, offset)
+		sql, args, compiledCols, err = dbCtx.Engine.BuildSearchWindowQueryWithColumns(dbCtx.Schema, shared.QueryKeyRoot, spec, sort, pageSize, offset)
 	} else {
 		// Unpaged query (internal callers such as validateCredentials)
-		sql, args, err = dbCtx.Engine.BuildSearchQuery(dbCtx.Schema, "root", spec)
+		sql, args, compiledCols, err = dbCtx.Engine.BuildSearchQueryWithColumns(dbCtx.Schema, shared.QueryKeyRoot, spec)
 	}
 
 	if err != nil {
@@ -2960,9 +3263,40 @@ func (p *Pipeline) searchPost(ctx context.Context, req *modules.Request) *module
 
 	if isPaged {
 		paged := modules.NewPagedResult(results, len(results), page, pageSize, totalRecords, sort)
+		paged.Columns = alignGridColumns(compiledCols, colNames)
 		return p.buildFinalResponse(paged)
 	}
 	return p.buildFinalResponse(results)
+}
+
+func alignGridColumns(compiled []shared.GridColumn, actualCols []string) []shared.GridColumn {
+	if len(compiled) == 0 || len(actualCols) == 0 {
+		return nil
+	}
+	out := make([]shared.GridColumn, 0, len(actualCols))
+	if len(compiled) == len(actualCols) {
+		for i, colName := range actualCols {
+			gc := compiled[i]
+			gc.Field = colName
+			out = append(out, gc)
+		}
+		return out
+	}
+	byLower := make(map[string][]shared.GridColumn, len(compiled))
+	for _, gc := range compiled {
+		key := strings.ToLower(strings.TrimSpace(gc.Field))
+		byLower[key] = append(byLower[key], gc)
+	}
+	for _, colName := range actualCols {
+		key := strings.ToLower(strings.TrimSpace(colName))
+		if q := byLower[key]; len(q) > 0 {
+			gc := q[0]
+			byLower[key] = q[1:]
+			gc.Field = colName
+			out = append(out, gc)
+		}
+	}
+	return out
 }
 
 func (*Pipeline) asMap(colNames []string, colTypes []*sql.ColumnType, rows *sql.Rows, values []any, valuePtrs []any) (map[string]any, core.Err) {
@@ -3056,9 +3390,9 @@ func parseCriteriaToNodes(criteriaStr string) ([]any, error) {
 		}
 
 		userPredicates = append(userPredicates, map[string]any{
-			"op":    op,
-			"field": cleanKey,
-			"value": cleanVal,
+			shared.QueryKeyOp:    op,
+			shared.QueryKeyField: cleanKey,
+			shared.QueryKeyValue: cleanVal,
 		})
 	}
 	return userPredicates, nil
@@ -3093,10 +3427,10 @@ func (p *Pipeline) buildParentPredicate(parentEntity core.EntityType, parentTabl
 			parentVersion = 1
 		}
 		return map[string]any{
-			"and": []any{
-				map[string]any{"op": "eq", "field": "EntityTypeName", "value": parentTypeName},
-				map[string]any{"op": "eq", "field": "EntityTypeVersion", "value": parentVersion},
-				map[string]any{"op": "eq", "field": "EntityId", "value": parentEntity.GetId()},
+			shared.QueryKeyAnd: []any{
+				map[string]any{shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: "EntityTypeName", shared.QueryKeyValue: parentTypeName},
+				map[string]any{shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: "EntityTypeVersion", shared.QueryKeyValue: parentVersion},
+				map[string]any{shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: "EntityId", shared.QueryKeyValue: parentEntity.GetId()},
 			},
 		}, nil
 
@@ -3135,7 +3469,7 @@ func (p *Pipeline) buildParentPredicate(parentEntity core.EntityType, parentTabl
 			return nil, core.AsErr(core.ErrSystem, fmt.Sprintf("could not resolve foreign key from %s to %s", targetTable.TableName, parentTable.TableName), nil)
 		}
 		return map[string]any{
-			"op": "eq", "field": fkField, "value": parentEntity.GetId(),
+			shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: fkField, shared.QueryKeyValue: parentEntity.GetId(),
 		}, nil
 		//end hydrate_depth_crud_fixes
 
@@ -3168,7 +3502,7 @@ func (p *Pipeline) buildParentPredicate(parentEntity core.EntityType, parentTabl
 			}
 		}
 		return map[string]any{
-			"op": "eq", "field": pkField, "value": fkValue,
+			shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: pkField, shared.QueryKeyValue: fkValue,
 		}, nil
 
 	case dmodelcore.ManyToMany:
@@ -3188,17 +3522,17 @@ func (p *Pipeline) buildParentPredicate(parentEntity core.EntityType, parentTabl
 			bridgeType = parentTable.SchemaName + "." + bridgeType
 		}
 		return map[string]any{
-			"op":    "in_subquery",
-			"field": pkField,
-			"subquery": map[string]any{
-				"root": "sq",
+			shared.QueryKeyOp:    string(shared.OpInSubquery),
+			shared.QueryKeyField: pkField,
+			shared.QueryKeySubquery: map[string]any{
+				shared.QueryKeyRoot: "sq",
 				"sq": map[string]any{
-					"type":       bridgeType,
-					"projection": []string{strings.TrimSpace(fks[1])},
-					"where": map[string]any{
-						"op":    "eq",
-						"field": strings.TrimSpace(fks[0]),
-						"value": parentEntity.GetId(),
+					shared.QueryKeyType:       bridgeType,
+					shared.QueryKeyProjection: []string{strings.TrimSpace(fks[1])},
+					shared.QueryKeyWhere: map[string]any{
+						shared.QueryKeyOp:    string(shared.OpEq),
+						shared.QueryKeyField: strings.TrimSpace(fks[0]),
+						shared.QueryKeyValue: parentEntity.GetId(),
 					},
 				},
 			},
@@ -3299,17 +3633,17 @@ func hasExplicitActiveFilter(clauses []any, alias string, activeAttr string) boo
 		if !ok {
 			continue
 		}
-		if andList, isAnd := m["and"].([]any); isAnd {
+		if andList, isAnd := m[shared.QueryKeyAnd].([]any); isAnd {
 			if hasExplicitActiveFilter(andList, alias, activeAttr) {
 				return true
 			}
 		}
-		if orList, isOr := m["or"].([]any); isOr {
+		if orList, isOr := m[shared.QueryKeyOr].([]any); isOr {
 			if hasExplicitActiveFilter(orList, alias, activeAttr) {
 				return true
 			}
 		}
-		field, _ := m["field"].(string)
+		field, _ := m[shared.QueryKeyField].(string)
 		cleanField := strings.TrimSpace(field)
 		if strings.Contains(cleanField, ".") {
 			parts := strings.SplitN(cleanField, ".", 2)

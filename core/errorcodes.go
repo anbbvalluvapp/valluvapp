@@ -18,6 +18,7 @@ const (
 	ErrUnsupportedDatabase = shared.ErrUnsupportedDatabase
 	ErrUser                = shared.ErrUser
 	ErrIndeterminate       = shared.ErrIndeterminate
+	ErrAuthorization       = shared.ErrAuthorization
 )
 
 var errorDefinitions = map[string]ErrorDef{
@@ -33,4 +34,5 @@ var errorDefinitions = map[string]ErrorDef{
 	ErrUnsupportedDatabase: {HttpStatus: http.StatusInternalServerError, DefaultMessage: "Unsupported database"},
 	ErrUser:                {HttpStatus: http.StatusBadRequest, DefaultMessage: "User error"},
 	ErrIndeterminate:       {HttpStatus: http.StatusInternalServerError, DefaultMessage: "Unknown err"},
+	ErrAuthorization:       {HttpStatus: http.StatusForbidden, DefaultMessage: "Access denied"},
 }

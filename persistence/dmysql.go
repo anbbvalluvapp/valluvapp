@@ -376,6 +376,14 @@ func (d *MySQLDialect) BuildElapsedSecondsExpr(startExpr, endExpr string) string
 	return fmt.Sprintf("TIMESTAMPDIFF(SECOND, %s, %s)", startExpr, endExpr)
 }
 
+func (d *MySQLDialect) ExtractHourUTC(expr string) string {
+	return fmt.Sprintf("HOUR(DATE_SUB(%s, INTERVAL TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), NOW()) MINUTE))", expr)
+}
+
+func (d *MySQLDialect) ExtractDayOfWeekUTC(expr string) string {
+	return fmt.Sprintf("(DAYOFWEEK(DATE_SUB(%s, INTERVAL TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), NOW()) MINUTE)) - 1)", expr)
+}
+
 func (d *MySQLDialect) FormatYearMonth(col string) string {
 	return fmt.Sprintf("DATE_FORMAT(%s, '%%Y-%%m')", d.QuoteIdentifier(col))
 }

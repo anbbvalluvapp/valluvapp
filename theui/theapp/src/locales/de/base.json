@@ -31,7 +31,7 @@
     "errorAuthFailed": "Authentifizierung fehlgeschlagen. Bitte überprüfen Sie Ihre Anmeldedaten.",
     "accessDeniedTitle": "Zugriff verweigert",
     "missingTenantDescription": "Fehlender Mandantenkontext: Die Anwendung muss über einen gültigen Mandantenpfad in der URL aufgerufen werden.",
-    "exampleUrl": "Beispiel: /ayush/theapp/ oder /nallunavu/theapp/",
+    "exampleUrl": "Beispiel: /<tenant>/theapp/",
     "ssoSignIn": "Mit SSO anmelden",
     "headerTitle": "valluvapp. sichere anmeldung - {tenant}"
   },

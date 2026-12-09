@@ -303,6 +303,32 @@ func parseOverridesTag(field reflect.StructField) []columnOverride {
 	return out
 }
 
+func parseAccessControlTag(field reflect.StructField) *EntityAccessControl {
+	ac := &EntityAccessControl{
+		App:      strings.ToLower(strings.TrimSpace(field.Tag.Get("app"))),
+		Library:  strings.ToLower(strings.TrimSpace(field.Tag.Get("library"))),
+		SelfCare: strings.ToLower(strings.TrimSpace(field.Tag.Get("selfcare"))),
+	}
+	if sfRaw := strings.TrimSpace(field.Tag.Get("safe_fields")); sfRaw != "" {
+		for _, part := range strings.Split(sfRaw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				ac.SafeFields = append(ac.SafeFields, p)
+			}
+		}
+	}
+	if mdRaw := strings.TrimSpace(field.Tag.Get("max_depth")); mdRaw != "" {
+		if d, err := strconv.Atoi(mdRaw); err == nil && d > 0 {
+			ac.MaxDepth = d
+		}
+	}
+	if gRaw := strings.TrimSpace(field.Tag.Get("grantable")); gRaw != "" {
+		if g, err := strconv.ParseBool(gRaw); err == nil {
+			ac.Grantable = &g
+		}
+	}
+	return ac
+}
+
 func applyColumnOverrides(table *Table, overrides []columnOverride) {
 	if table == nil || len(overrides) == 0 {
 		return
@@ -411,6 +437,11 @@ func (s *Schema) parseFields(ctx context.Context, t reflect.Type, table *Table, 
 			if ovs := parseOverridesTag(field); len(ovs) > 0 && overrides != nil {
 				*overrides = append(*overrides, ovs...)
 			}
+			continue
+		}
+
+		if field.Type == HASACCESSCONTROL_TYPE {
+			table.AccessControl = parseAccessControlTag(field)
 			continue
 		}
 

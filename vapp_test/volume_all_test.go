@@ -64,7 +64,7 @@ type volGeoLocation struct {
 var (
 	inMaleFirstNames = []string{
 		"Aarav", "Vivaan", "Aditya", "Vihaan", "Arjun", "Sai", "Reyansh", "Ayaan", "Krishna", "Ishaan",
-		"Karthik", "Pranav", "Rohan", "Siddharth", "Vikram", "Nikhil", "Arvind", "Sundar", "Ramesh", "Suresh",
+		"Kavin", "Pranav", "Rohan", "Siddharth", "Vikram", "Nikhil", "Arvind", "Sundar", "Ramesh", "Suresh",
 		"Mahesh", "Rajesh", "Deepak", "Gaurav", "Harish", "Kiran", "Manoj", "Naveen", "Prakash", "Rahul",
 		"Sanjay", "Tarun", "Varun", "Yogesh", "Abhishek", "Anirudh", "Bharath", "Chandan", "Dinesh", "Ganesh",
 		"Hemant", "Jayanth", "Keshav", "Lokesh", "Madhav", "Nitin", "Omkar", "Pankaj", "Raghav", "Shankar",
@@ -399,12 +399,18 @@ func (c *volHTTPClient) loginOIDC(t *testing.T, userID string) {
 
 func (c *volHTTPClient) get(t *testing.T, module, path string) (int, []byte) {
 	t.Helper()
+	code, raw, _ := c.getWithHeaders(t, module, path)
+	return code, raw
+}
+
+func (c *volHTTPClient) getWithHeaders(t *testing.T, module, path string) (int, []byte, http.Header) {
+	t.Helper()
 	url := c.svcURL(module, path)
 	resp, err := c.client.Get(url)
 	require.NoError(t, err, "GET %s failed", url)
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, raw
+	return resp.StatusCode, raw, resp.Header.Clone()
 }
 
 func (c *volHTTPClient) post(t *testing.T, module, path string, payload any) (int, []byte) {
@@ -542,6 +548,7 @@ type volUserSpec struct {
 	Since     *time.Time
 	Till      *time.Time
 	Grants    []volRoleGrantSpec
+	M2MRoles  []string
 }
 
 type volScopeNodeSpec struct {
@@ -614,6 +621,120 @@ func volFindUser(ctx context.Context, coreMod modules.DomainModule, userID strin
 	return users[0]
 }
 
+// volEnsureTenantRBACMode updates an existing tenant's Config JSON ("rbac_mode")
+// to targetMode (defaulting to "enforce") if not already set to that mode.
+func volEnsureTenantRBACMode(t *testing.T, ctx context.Context, coreMod modules.DomainModule, existing *coremodel.Tenant, targetMode string) {
+	t.Helper()
+	if existing == nil || existing.GetId() == 0 {
+		return
+	}
+	targetMode = strings.ToLower(strings.TrimSpace(targetMode))
+	if targetMode == "" {
+		targetMode = core.RBAC_MODE_ENFORCE
+	}
+
+	curMode := ""
+	if existing.Config != nil {
+		if raw, ok := existing.Config["rbac_mode"].(string); ok {
+			curMode = strings.ToLower(strings.TrimSpace(raw))
+		}
+	}
+	if curMode == targetMode {
+		t.Logf("[tenant:%s] Config.rbac_mode already %q (id=%d)", existing.Mnemonic, targetMode, existing.GetId())
+		return
+	}
+
+	cfg := make(coremodel.JSON, len(existing.Config)+1)
+	for k, v := range existing.Config {
+		cfg[k] = v
+	}
+	cfg["rbac_mode"] = targetMode
+	existing.Config = cfg
+
+	body, err := json.Marshal(existing)
+	require.NoError(t, err)
+
+	resp := coreMod.Execute(ctx, &modules.Request{
+		Path:   fmt.Sprintf("/t/%d", existing.GetId()),
+		Method: http.MethodPost,
+		Body:   body,
+	})
+	require.NotNil(t, resp, "tenant %s update rbac_mode returned nil response", existing.Mnemonic)
+	require.Nil(t, resp.Error, "tenant %s update rbac_mode failed: %v", existing.Mnemonic, resp.Error)
+	require.Contains(t, volWriteOKStatuses, resp.StatusCode, "tenant %s update rbac_mode unexpected status", existing.Mnemonic)
+
+	modules.InvalidateAuthzCache(existing.Mnemonic)
+	t.Logf("[tenant:%s] updated Config.rbac_mode: %q -> %q", existing.Mnemonic, curMode, targetMode)
+}
+
+// TestVolumes_EnableRBACEnforceOnExistingTenants switches all active existing
+// tenants in core.tenant to Config.rbac_mode = "enforce" (idempotently).
+func TestVolumes_EnableRBACEnforceOnExistingTenants(t *testing.T) {
+	dbCtx, derr := persistence.GetDatabase(context.Background())
+	if derr != nil || dbCtx == nil || dbCtx.DB == nil || dbCtx.DB.Ping() != nil {
+		t.Skip("Skipping TestVolumes_EnableRBACEnforceOnExistingTenants: OLTP database connection not available")
+		return
+	}
+	if core.GetSysMnemonic() == "" {
+		t.Skip("system context not initialized; run via vapp test harness with <sysid>.env loaded")
+	}
+
+	sysCtx := core.GetSysContext()
+	coreMod, cerr := modules.GetModule("core")
+	require.Nil(t, cerr, "core module lookup failed")
+	require.NotNil(t, coreMod, "core module is nil")
+
+	ctx := core.WithUserId(sysCtx, core.GetSysUserId())
+	targetMode := strings.ToLower(strings.TrimSpace(os.Getenv("VAPP_VOL_RBAC_MODE")))
+	if targetMode == "" {
+		targetMode = core.RBAC_MODE_ENFORCE
+	}
+
+	resp := coreMod.Execute(ctx, &modules.Request{
+		Path:   "/t?page=1&page_size=500",
+		Method: http.MethodGet,
+	})
+	require.NotNil(t, resp, "list tenants returned nil response")
+	require.Nil(t, resp.Error, "list tenants failed: %v", resp.Error)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "list tenants unexpected status")
+
+	tenants, _, xerr := modules.Extract[coremodel.Tenant](resp.Payload)
+	require.Nil(t, xerr, "extract tenants failed: %v", xerr)
+
+	updated := 0
+	for _, ten := range tenants {
+		if ten == nil || strings.TrimSpace(ten.Mnemonic) == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ten.Mnemonic)), "sys") || !ten.IsActive() {
+			continue
+		}
+		volEnsureTenantRBACMode(t, ctx, coreMod, ten, targetMode)
+		updated++
+	}
+	t.Logf("[rbac] verified/updated %d active tenant(s) to rbac_mode=%q", updated, targetMode)
+}
+
+func volLoadTenantSelfCareConfig(mnemonic string) *core.SelfCareConfig {
+	for _, p := range []string{
+		fmt.Sprintf("../../example/%s/%s.json", mnemonic, mnemonic),
+		fmt.Sprintf("../example/%s/%s.json", mnemonic, mnemonic),
+		fmt.Sprintf("../zexec/%s.json", mnemonic),
+		fmt.Sprintf("zexec/%s.json", mnemonic),
+	} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var tc core.TenantConfig
+		if json.Unmarshal(raw, &tc) == nil && tc.SelfCare != nil && tc.SelfCare.IsEnabled() {
+			return tc.SelfCare
+		}
+		return nil
+	}
+	return nil
+}
+
 // volEnsureTenantAndCoreUsers leaves an existing tenant, admin (<mnemonic>),
 // or staff (<mnemonic>s) untouched; creates only what is missing.
 func volEnsureTenantAndCoreUsers(t *testing.T, rng *rand.Rand, mnemonic, name, brand, domicile, moduleName string, since time.Time) {
@@ -633,9 +754,34 @@ func volEnsureTenantAndCoreUsersWithAuth(t *testing.T, rng *rand.Rand, mnemonic,
 
 	ctx := core.WithUserId(sysCtx, core.GetSysUserId())
 	till := time.Now().UTC().AddDate(5, 0, 0)
+	rbacMode := strings.ToLower(strings.TrimSpace(os.Getenv("VAPP_VOL_RBAC_MODE")))
+	if rbacMode == "" {
+		rbacMode = core.RBAC_MODE_ENFORCE
+	}
+	fileSelfCare := volLoadTenantSelfCareConfig(mnemonic)
 
 	if existing := volFindTenant(ctx, coreMod, mnemonic); existing != nil {
-		t.Logf("[tenant:%s] already exists (id=%d), leaving untouched", mnemonic, existing.Id)
+		t.Logf("[tenant:%s] already exists (id=%d), ensuring rbac_mode=%s", mnemonic, existing.Id, rbacMode)
+		if fileSelfCare != nil && (existing.Config == nil || existing.Config["selfcare"] == nil) {
+			cfgMap := make(coremodel.JSON, len(existing.Config)+1)
+			for k, v := range existing.Config {
+				cfgMap[k] = v
+			}
+			cfgMap["selfcare"] = fileSelfCare
+			existing.Config = cfgMap
+			if scBody, mErr := json.Marshal(existing); mErr == nil {
+				scResp := coreMod.Execute(ctx, &modules.Request{
+					Path:   fmt.Sprintf("/t/%d", existing.GetId()),
+					Method: http.MethodPost,
+					Body:   scBody,
+				})
+				require.NotNil(t, scResp)
+				require.NoError(t, scResp.Error)
+				modules.InvalidateAuthzCache(existing.Mnemonic)
+				core.DeregisterItem(core.PrefixString("vatenantttl", strings.ToLower(strings.TrimSpace(existing.Mnemonic))))
+			}
+		}
+		volEnsureTenantRBACMode(t, ctx, coreMod, existing, rbacMode)
 	} else {
 		cfg := core.VerifyConfig(&core.TenantConfig{
 			Mnemonic:      mnemonic,
@@ -643,7 +789,9 @@ func volEnsureTenantAndCoreUsersWithAuth(t *testing.T, rng *rand.Rand, mnemonic,
 			BrandName:     brand,
 			DefaultLocale: "en_US",
 			AuthMode:      authMode,
+			RBACMode:      rbacMode,
 			OIDC:          oidcCfg,
+			SelfCare:      fileSelfCare,
 			Modules: []core.ModuleConfig{
 				{Name: "core"},
 				{Name: "agent"},
@@ -714,6 +862,8 @@ func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.Dom
 	}
 
 	nowUTC := core.ToDate(time.Now().UTC())
+	hashedPwd, hashErr := common.HashPassword(u.Password)
+	require.Nil(t, hashErr, "hash password %s failed", u.UserID)
 	userPayload := map[string]any{
 		"UserId":       u.UserID,
 		"FirstName":    u.FirstName,
@@ -725,7 +875,7 @@ func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.Dom
 		"Till":         till.Format(time.RFC3339),
 		"Passwords": []map[string]any{
 			{
-				"PasswordHash": common.HashWithSHA256(u.Password),
+				"PasswordHash": hashedPwd,
 				"Since":        nowUTC.Format(time.RFC3339),
 			},
 		},
@@ -750,7 +900,7 @@ func volEnsureUserViaCore(t *testing.T, ctx context.Context, coreMod modules.Dom
 }
 
 // volEnsureActivePassword checks whether an existing test user's deterministic password
-// has expired (e.g. from an older DB seed) and refreshes its Till to today + validityDays.
+// has expired or diverged (e.g. from an older DB seed or another test run) and resets its hash and Till.
 func volEnsureActivePassword(t *testing.T, ctx context.Context, coreMod modules.DomainModule, existing *coremodel.User, userID, password string) {
 	t.Helper()
 	tenant, tok := core.GetValue(ctx, coremodel.TenantKey)
@@ -758,7 +908,7 @@ func volEnsureActivePassword(t *testing.T, ctx context.Context, coreMod modules.
 		return
 	}
 	_, cerr := modules.ValidateCredentials(ctx, tenant.Mnemonic, userID, password)
-	if cerr == nil || cerr.Code() != common.ErrPasswordExpired {
+	if cerr == nil {
 		return
 	}
 
@@ -767,8 +917,12 @@ func volEnsureActivePassword(t *testing.T, ctx context.Context, coreMod modules.
 	table := coreMod.GetEntityDefinition("UserPassword")
 	require.NotNil(t, table, "UserPassword table definition not found")
 
-	newTill := core.ToDate(time.Now().UTC()).AddDate(0, 0, core.ResolvePasswordValidityDays(ctx))
+	today := core.ToDate(time.Now().UTC())
+	newTill := today.AddDate(0, 0, core.ResolvePasswordValidityDays(ctx))
+	passHash, hashErr := common.HashPassword(password)
+	require.Nil(t, hashErr, "hash password %s failed", userID)
 	tillCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Till"))
+	hashCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("PasswordHash"))
 	tenantCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.GetTenantColName())
 	userCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("UserId"))
 	idCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Id"))
@@ -782,16 +936,28 @@ func volEnsureActivePassword(t *testing.T, ctx context.Context, coreMod modules.
 		idCol,
 	)
 	if err := dbctx.DB.QueryRowContext(ctx, selectQ, tenant.GetId(), existing.Id).Scan(&latestID); err != nil || latestID == 0 {
+		body, _ := json.Marshal(map[string]any{
+			"User":         map[string]any{"Id": existing.Id},
+			"PasswordHash": passHash,
+			"Since":        today.Format(time.DateOnly),
+			"Till":         newTill.Format(time.DateOnly),
+		})
+		res := coreMod.Execute(ctx, &modules.Request{Path: "/up", Method: http.MethodPost, Body: body})
+		require.Nil(t, res.Error, "failed to create active UserPassword for %s", userID)
+		t.Logf("[user:%s] created active password Till -> %s", userID, newTill.Format(time.DateOnly))
 		return
 	}
 	updateQ := dbctx.Dialect.BuildUpdate(
 		table.FullTableName(),
-		[]string{fmt.Sprintf("%s = %s", tillCol, dbctx.Dialect.Placeholder(1))},
-		fmt.Sprintf("%s = %s AND %s = %s", idCol, dbctx.Dialect.Placeholder(2), tenantCol, dbctx.Dialect.Placeholder(3)),
+		[]string{
+			fmt.Sprintf("%s = %s", hashCol, dbctx.Dialect.Placeholder(1)),
+			fmt.Sprintf("%s = %s", tillCol, dbctx.Dialect.Placeholder(2)),
+		},
+		fmt.Sprintf("%s = %s AND %s = %s", idCol, dbctx.Dialect.Placeholder(3), tenantCol, dbctx.Dialect.Placeholder(4)),
 	)
-	_, err := dbctx.DB.ExecContext(ctx, updateQ, newTill, latestID, tenant.GetId())
-	require.NoError(t, err, "failed to refresh expired password Till for %s", userID)
-	t.Logf("[user:%s] refreshed expired password id=%d Till -> %s", userID, latestID, newTill.Format(time.DateOnly))
+	_, err := dbctx.DB.ExecContext(ctx, updateQ, passHash, newTill, latestID, tenant.GetId())
+	require.NoError(t, err, "failed to sync password hash and Till for %s", userID)
+	t.Logf("[user:%s] synced active password id=%d Till -> %s", userID, latestID, newTill.Format(time.DateOnly))
 }
 
 func volRoleCategory(code string) string {
@@ -809,7 +975,53 @@ func volRoleCategory(code string) string {
 	}
 }
 
-func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volScopeNodeSpec, users []volUserSpec, tenantSince time.Time) map[string]uint64 {
+type volRolePermSpec struct {
+	Role      string
+	Module    string
+	Entity    string
+	CanRead   bool
+	CanCreate bool
+	CanUpdate bool
+	CanDelete bool
+	Since     *time.Time
+	Till      *time.Time
+}
+
+func volEnsureRole(t *testing.T, adminHC *volHTTPClient, roleIDs map[string]uint64, roleCode string, tenantSince time.Time) uint64 {
+	t.Helper()
+	roleCode = strings.TrimSpace(roleCode)
+	if roleCode == "" {
+		return 0
+	}
+	if id := roleIDs[roleCode]; id > 0 {
+		return id
+	}
+	if gCode, gRaw := adminHC.get(t, "core", "r/Code="+roleCode); gCode == http.StatusOK {
+		if existingID := extractIDFromJSON(gRaw); existingID > 0 {
+			roleIDs[roleCode] = existingID
+			return existingID
+		}
+	}
+	payload := map[string]any{
+		"Category":    volRoleCategory(roleCode),
+		"Code":        roleCode,
+		"Name":        roleCode,
+		"Description": roleCode + " role",
+		"Since":       tenantSince.Format(time.RFC3339),
+	}
+	if strings.EqualFold(roleCode, "LEGACY_EXPIRED_ROLE") {
+		yesterday := core.ToDate(time.Now().UTC()).AddDate(0, 0, -1)
+		payload["Till"] = yesterday.Format(time.RFC3339)
+	}
+	code, raw := adminHC.post(t, "core", "r", payload)
+	require.Contains(t, volWriteOKStatuses, code, "create Role %s failed: %s", roleCode, string(raw))
+	id := extractIDFromJSON(raw)
+	require.NotZero(t, id, "Role %s returned zero id", roleCode)
+	roleIDs[roleCode] = id
+	return id
+}
+
+func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volScopeNodeSpec, users []volUserSpec, tenantSince time.Time) (map[string]uint64, map[string]uint64) {
 	t.Helper()
 	scopeIDs := make(map[string]uint64, len(scopes))
 	for _, s := range scopes {
@@ -842,29 +1054,14 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 		require.NotZero(t, scopeIDs[s.Code], "ScopeGroup %s returned zero id", s.Code)
 	}
 
-	// Ensure all referenced Role entities exist before creating UserRoleAssignments
+	// Ensure all referenced Role entities (both URA grants and M2M User.Roles) exist first
 	roleIDs := make(map[string]uint64)
 	for _, u := range users {
 		for _, g := range u.Grants {
-			if _, ok := roleIDs[g.Role]; ok {
-				continue
-			}
-			if gCode, gRaw := hc.get(t, "core", "r/Code="+g.Role); gCode == http.StatusOK {
-				if existingID := extractIDFromJSON(gRaw); existingID > 0 {
-					roleIDs[g.Role] = existingID
-					continue
-				}
-			}
-			code, raw := hc.post(t, "core", "r", map[string]any{
-				"Category":    volRoleCategory(g.Role),
-				"Code":        g.Role,
-				"Name":        g.Role,
-				"Description": g.Role + " role",
-				"Since":       tenantSince.Format(time.RFC3339),
-			})
-			require.Contains(t, volWriteOKStatuses, code, "create Role %s failed: %s", g.Role, string(raw))
-			roleIDs[g.Role] = extractIDFromJSON(raw)
-			require.NotZero(t, roleIDs[g.Role], "Role %s returned zero id", g.Role)
+			volEnsureRole(t, hc, roleIDs, g.Role, tenantSince)
+		}
+		for _, m2mRole := range u.M2MRoles {
+			volEnsureRole(t, hc, roleIDs, m2mRole, tenantSince)
 		}
 	}
 
@@ -879,6 +1076,7 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 
 	userIDs := make(map[string]uint64, len(users))
 	userTill := time.Now().UTC().AddDate(3, 0, 0)
+	linkedM2M := false
 	for _, u := range users {
 		uSince := tenantSince
 		if u.Since != nil && !u.Since.IsZero() {
@@ -890,7 +1088,24 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 		}
 		createdUser, newlyCreated := volEnsureUserViaCore(t, tCtx, coreMod, u, uSince, uTill)
 		userIDs[u.UserID] = createdUser.Id
-		if !newlyCreated && volUserHasURAs(t, hc, createdUser.Id) {
+
+		if len(u.M2MRoles) > 0 {
+			roleRefs := make([]map[string]any, 0, len(u.M2MRoles))
+			for _, m2mRole := range u.M2MRoles {
+				rid := roleIDs[m2mRole]
+				require.NotZero(t, rid, "M2M RoleId missing for %s/%s", u.UserID, m2mRole)
+				roleRefs = append(roleRefs, map[string]any{"Id": rid})
+			}
+			code, raw := hc.post(t, "core", fmt.Sprintf("u/%d", createdUser.Id), map[string]any{
+				"Id":    createdUser.Id,
+				"Roles": roleRefs,
+			})
+			require.Contains(t, volWriteOKStatuses, code,
+				"link M2M Roles %s -> %v failed: %s", u.UserID, u.M2MRoles, string(raw))
+			linkedM2M = true
+		}
+
+		if len(u.Grants) == 0 || (!newlyCreated && volUserHasURAs(t, hc, createdUser.Id)) {
 			continue
 		}
 		for _, g := range u.Grants {
@@ -914,7 +1129,505 @@ func volProvisionScopesAndUsers(t *testing.T, hc *volHTTPClient, scopes []volSco
 				"assign URA %s/%s@%s failed: %s", u.UserID, g.Role, g.ScopeCode, string(raw))
 		}
 	}
-	return userIDs
+	if linkedM2M {
+		modules.InvalidateAuthzCache(hc.mnemonic)
+	}
+	return userIDs, roleIDs
+}
+
+// volProvisionRolePermissions idempotently ensures Roles and RolePermission rules
+// exist for both pattern-based (*, hc*, Claim*, *Bill*, CSV) and exact entity rules.
+func volProvisionRolePermissions(t *testing.T, adminHC *volHTTPClient, roleIDs map[string]uint64, specs []volRolePermSpec, tenantSince time.Time) {
+	t.Helper()
+	if roleIDs == nil {
+		roleIDs = make(map[string]uint64)
+	}
+	// Ensure any extra roles (e.g. RESTRICTED_USER, AUDITOR, LEGACY_EXPIRED_ROLE) exist
+	for _, sp := range specs {
+		volEnsureRole(t, adminHC, roleIDs, sp.Role, tenantSince)
+	}
+
+	// Index existing RolePermissions per RoleId to remain strictly idempotent
+	existingByRole := make(map[uint64]map[string]bool)
+	loadExisting := func(rid uint64) map[string]bool {
+		if m, ok := existingByRole[rid]; ok {
+			return m
+		}
+		m := make(map[string]bool)
+		gCode, gRaw := adminHC.get(t, "core", fmt.Sprintf("rp/RoleId=%d?page=1&page_size=500", rid))
+		if gCode == http.StatusOK {
+			unwrapped := unwrapEnvelopeData(gRaw)
+			var list []map[string]any
+			if err := json.Unmarshal(unwrapped, &list); err != nil {
+				var paged struct {
+					Records []map[string]any `json:"records"`
+				}
+				if err2 := json.Unmarshal(unwrapped, &paged); err2 == nil {
+					list = paged.Records
+				}
+			}
+			for _, row := range list {
+				mod, _ := row["Module"].(string)
+				ent, _ := row["Entity"].(string)
+				if mod != "" && ent != "" {
+					m[strings.ToLower(strings.TrimSpace(mod))+"|"+strings.ToLower(strings.TrimSpace(ent))] = true
+				}
+			}
+		}
+		existingByRole[rid] = m
+		return m
+	}
+
+	for _, sp := range specs {
+		rid := roleIDs[sp.Role]
+		require.NotZero(t, rid, "RoleId missing for %s", sp.Role)
+		existing := loadExisting(rid)
+		key := strings.ToLower(strings.TrimSpace(sp.Module)) + "|" + strings.ToLower(strings.TrimSpace(sp.Entity))
+		if existing[key] {
+			continue
+		}
+		rpSince := tenantSince
+		if sp.Since != nil && !sp.Since.IsZero() {
+			rpSince = *sp.Since
+		}
+		payload := map[string]any{
+			"Role":      map[string]any{"Id": rid},
+			"Module":    sp.Module,
+			"Entity":    sp.Entity,
+			"CanRead":   sp.CanRead,
+			"CanCreate": sp.CanCreate,
+			"CanUpdate": sp.CanUpdate,
+			"CanDelete": sp.CanDelete,
+			"Since":     rpSince.Format(time.RFC3339),
+		}
+		if sp.Till != nil && !sp.Till.IsZero() {
+			payload["Till"] = sp.Till.Format(time.RFC3339)
+		}
+		code, raw := adminHC.post(t, "core", "rp", payload)
+		require.Contains(t, volWriteOKStatuses, code, "create RolePermission %s (%s.%s) failed: %s", sp.Role, sp.Module, sp.Entity, string(raw))
+		existing[key] = true
+	}
+}
+
+func volDomainRolePermissions(domainMod, primaryEntity, purgeEntity, opsRole, opsRWPattern, opsReadPattern, finRole, finRWPattern, finReadPattern, csRole, csRWPattern string) []volRolePermSpec {
+	today := core.ToDate(time.Now().UTC())
+	expiredTill := today.AddDate(0, 0, -1)
+	futureSince := today.AddDate(2, 0, 0)
+
+	specs := []volRolePermSpec{
+		// ADMIN: full wildcard access across all modules and entities
+		{Role: "ADMIN", Module: "*", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+
+		// MANAGER: full domain CRUD + SR/Attachments/Address + ref/catalog + AI agents
+		{Role: "MANAGER", Module: domainMod, Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+		{Role: "MANAGER", Module: "core", Entity: "ServiceRequest*,Attachment", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+		{Role: "MANAGER", Module: "core", Entity: "Address", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+		{Role: "MANAGER", Module: "core", Entity: "Category,SubCategory,ReferenceData,Product,Rate", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+		{Role: "MANAGER", Module: "agent", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+
+		// AUDITOR: global read-only (*.*)
+		{Role: "AUDITOR", Module: "*", Entity: "*", CanRead: true},
+
+		// INTAKE_CLERK: granular R+C only on primary intake entity + Address (no Update/Delete)
+		{Role: "INTAKE_CLERK", Module: domainMod, Entity: primaryEntity, CanRead: true, CanCreate: true},
+		{Role: "INTAKE_CLERK", Module: "core", Entity: "Address", CanRead: true, CanCreate: true},
+		{Role: "INTAKE_CLERK", Module: "core", Entity: "Category,SubCategory,ReferenceData", CanRead: true},
+		{Role: "INTAKE_CLERK", Module: "agent", Entity: "*", CanRead: true},
+
+		// DATA_STEWARD: granular R+U only on primary entity + Address (no Create/Delete)
+		{Role: "DATA_STEWARD", Module: domainMod, Entity: primaryEntity, CanRead: true, CanUpdate: true},
+		{Role: "DATA_STEWARD", Module: "core", Entity: "Address", CanRead: true, CanUpdate: true},
+		{Role: "DATA_STEWARD", Module: "agent", Entity: "*", CanRead: true},
+
+		// RECORDS_PURGER: granular R+D only on deletable target entity (no Create/Update)
+		{Role: "RECORDS_PURGER", Module: domainMod, Entity: purgeEntity, CanRead: true, CanDelete: true},
+		{Role: "RECORDS_PURGER", Module: "agent", Entity: "*", CanRead: true},
+
+		// EXPIRED_PERM_ROLE: active role holding only expired and future RolePermission windows (0 currently-effective grants)
+		{Role: "EXPIRED_PERM_ROLE", Module: domainMod, Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true, Till: &expiredTill},
+		{Role: "EXPIRED_PERM_ROLE", Module: "core", Entity: "ServiceRequest*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true, Since: &futureSince},
+
+		// LEGACY_EXPIRED_ROLE: expired Role (Till = yesterday) holding active *.* full CRUD rules (must grant nothing)
+		{Role: "LEGACY_EXPIRED_ROLE", Module: "*", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+	}
+
+	if opsRole != "" {
+		if opsRWPattern != "" {
+			specs = append(specs, volRolePermSpec{Role: opsRole, Module: domainMod, Entity: opsRWPattern, CanRead: true, CanCreate: true, CanUpdate: true})
+		}
+		if opsReadPattern != "" {
+			specs = append(specs, volRolePermSpec{Role: opsRole, Module: domainMod, Entity: opsReadPattern, CanRead: true})
+		}
+		specs = append(specs,
+			volRolePermSpec{Role: opsRole, Module: "core", Entity: "ServiceRequest*,Attachment", CanRead: true, CanCreate: true, CanUpdate: true},
+			volRolePermSpec{Role: opsRole, Module: "core", Entity: "Address", CanRead: true, CanCreate: true, CanUpdate: true},
+			volRolePermSpec{Role: opsRole, Module: "core", Entity: "Category,SubCategory,ReferenceData", CanRead: true},
+			volRolePermSpec{Role: opsRole, Module: "agent", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true},
+		)
+	}
+
+	if finRole != "" {
+		if finRWPattern != "" {
+			specs = append(specs, volRolePermSpec{Role: finRole, Module: domainMod, Entity: finRWPattern, CanRead: true, CanCreate: true, CanUpdate: true})
+		}
+		if finReadPattern != "" {
+			specs = append(specs, volRolePermSpec{Role: finRole, Module: domainMod, Entity: finReadPattern, CanRead: true})
+		}
+		specs = append(specs,
+			volRolePermSpec{Role: finRole, Module: "core", Entity: "ServiceRequest*,Attachment,Category,SubCategory,ReferenceData", CanRead: true},
+			volRolePermSpec{Role: finRole, Module: "core", Entity: "Address", CanRead: true},
+			volRolePermSpec{Role: finRole, Module: "agent", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true},
+		)
+	}
+
+	if csRole != "" {
+		if csRWPattern != "" {
+			specs = append(specs, volRolePermSpec{Role: csRole, Module: domainMod, Entity: csRWPattern, CanRead: true, CanUpdate: true})
+		}
+		specs = append(specs,
+			volRolePermSpec{Role: csRole, Module: domainMod, Entity: "*", CanRead: true},
+			volRolePermSpec{Role: csRole, Module: "core", Entity: "ServiceRequest*,Attachment", CanRead: true, CanCreate: true, CanUpdate: true, CanDelete: true},
+			volRolePermSpec{Role: csRole, Module: "core", Entity: "Address", CanRead: true, CanUpdate: true},
+			volRolePermSpec{Role: csRole, Module: "core", Entity: "Category,SubCategory,ReferenceData", CanRead: true},
+			volRolePermSpec{Role: csRole, Module: "agent", Entity: "*", CanRead: true, CanCreate: true, CanUpdate: true},
+		)
+	}
+	return specs
+}
+
+func volHCPayerRolePermissions() []volRolePermSpec {
+	return volDomainRolePermissions(
+		"hcpayer",
+		"Subscriber", "Subscriber",
+		"CLAIMS_ADJUDICATOR", "Claim*,Authorization", "Subscriber,Dependent,Enrollment*,Policy*",
+		"FINANCE_ANALYST", "*Bill*,*Rate*,BrokerAgent,Policy*", "Subscriber,Enrollment*,Claim*",
+		"CS_MANAGER", "",
+	)
+}
+
+func volFINRBankRolePermissions() []volRolePermSpec {
+	return volDomainRolePermissions(
+		"finrbank",
+		"Customer", "Customer",
+		"BRANCH_OFFICER", "Customer,Account,Nominee,SavingsDetail,DepositDetail,CreditDetail", "AccountPlan,*Rate*,TransactionLedger",
+		"FINANCE_ANALYST", "AccountPlan,*Rate*,TransactionLedger,RepaymentSchedule,Collateral", "Customer,Account",
+		"CS_MANAGER", "",
+	)
+}
+
+func volHCProviderRolePermissions() []volRolePermSpec {
+	return volDomainRolePermissions(
+		"hcprovider",
+		"Patient", "ServiceItem",
+		"CLINICAL_LEAD", "Patient,Visit,Admission,EpisodeOfCare,CourseOfTreatment,Order*,Encounter*", "ServiceItem,TreatmentPackage*,CareRateSheet",
+		"FINANCE_ANALYST", "EncounterCharge,CareRateSheet,ServiceItem,TreatmentPackage*", "Patient,Visit,Admission",
+		"WARD_SUPERVISOR", "Patient,Visit,Admission,EpisodeOfCare",
+	)
+}
+
+// volRBACUITestUsers builds deterministic UI-testable users per tenant:
+// <mnemonic>mgr (MANAGER), <mnemonic>ops (ops role), <mnemonic>fin (FINANCE_ANALYST),
+// <mnemonic>cs (CS/ward role), <mnemonic>ro (AUDITOR read-only),
+// <mnemonic>combo (multi-role OR union), <mnemonic>none (zero permissions),
+// <mnemonic>intake (INTAKE_CLERK R+C), <mnemonic>steward (DATA_STEWARD R+U),
+// <mnemonic>purger (RECORDS_PURGER R+D), <mnemonic>m2m (direct User.Roles only),
+// <mnemonic>merge (M2M INTAKE_CLERK + URA DATA_STEWARD verb merge R+C+U),
+// <mnemonic>expperm (expired/future RolePermissions), and <mnemonic>exprole (expired Role).
+func volRBACUITestUsers(mnemonic, domain, rootScopeCode, allStates, allBranches, allFacilities string, tenantSince, now time.Time, opsRole, csRole string) []volUserSpec {
+	futureTill := volDatePtr(now.Year()+2, 12, 31)
+	mkGrant := func(role string) volRoleGrantSpec {
+		return volRoleGrantSpec{
+			Role: role, ScopeCode: rootScopeCode, ScopeMode: "ANY",
+			States: allStates, Branches: allBranches, Facilities: allFacilities,
+			Since: tenantSince, Till: futureTill,
+		}
+	}
+	defs := []struct {
+		suffix   string
+		first    string
+		last     string
+		sex      string
+		grants   []volRoleGrantSpec
+		m2mRoles []string
+	}{
+		{"mgr", "RBAC", "Manager", "M", []volRoleGrantSpec{mkGrant("MANAGER")}, nil},
+		{"ops", "RBAC", "Operator", "F", []volRoleGrantSpec{mkGrant(opsRole)}, nil},
+		{"fin", "RBAC", "Finance", "M", []volRoleGrantSpec{mkGrant("FINANCE_ANALYST")}, nil},
+		{"cs", "RBAC", "Support", "F", []volRoleGrantSpec{mkGrant(csRole)}, nil},
+		{"ro", "RBAC", "Auditor", "M", []volRoleGrantSpec{mkGrant("AUDITOR")}, nil},
+		{"combo", "RBAC", "Combined", "F", []volRoleGrantSpec{mkGrant(opsRole), mkGrant("FINANCE_ANALYST")}, nil},
+		{"none", "RBAC", "Restricted", "M", []volRoleGrantSpec{mkGrant("RESTRICTED_USER")}, nil},
+		{"intake", "RBAC", "IntakeClerk", "F", []volRoleGrantSpec{mkGrant("INTAKE_CLERK")}, nil},
+		{"steward", "RBAC", "DataSteward", "M", []volRoleGrantSpec{mkGrant("DATA_STEWARD")}, nil},
+		{"purger", "RBAC", "RecordsPurger", "F", []volRoleGrantSpec{mkGrant("RECORDS_PURGER")}, nil},
+		{"m2m", "RBAC", "DirectM2M", "M", nil, []string{opsRole}},
+		{"merge", "RBAC", "MergedVerbs", "F", []volRoleGrantSpec{mkGrant("DATA_STEWARD")}, []string{"INTAKE_CLERK"}},
+		{"expperm", "RBAC", "ExpiredPerms", "M", []volRoleGrantSpec{mkGrant("EXPIRED_PERM_ROLE")}, nil},
+		{"exprole", "RBAC", "ExpiredRole", "F", []volRoleGrantSpec{mkGrant("LEGACY_EXPIRED_ROLE")}, nil},
+	}
+	users := make([]volUserSpec, 0, len(defs))
+	for i, d := range defs {
+		uid := mnemonic + d.suffix
+		users = append(users, volUserSpec{
+			UserID:    uid,
+			Password:  volPasswordFor(uid),
+			FirstName: d.first,
+			LastName:  d.last,
+			Sex:       d.sex,
+			Email:     fmt.Sprintf("%s@%s", uid, domain),
+			Phone:     fmt.Sprintf("+1-555-090-%04d", i+1),
+			Grants:    d.grants,
+			M2MRoles:  d.m2mRoles,
+		})
+	}
+	return users
+}
+
+type volRBACVerifySpec struct {
+	BaseURL            string
+	Mnemonic           string
+	DomainMod          string
+	PrimaryPath        string
+	PrimaryEntity      string
+	OpsOnlyReadPath    string
+	FinOnlyReadPath    string
+	FinOnlyWritePath   string
+	FinOnlyWriteEntity string
+	CSReadOnlyPath     string
+	CreatePayload      func(tag int64) map[string]any
+	UpdatePayload      func(id uint64, tag int64) map[string]any
+	PurgePath          string
+	PurgeEntity        string
+	PurgeCreatePayload func(tag int64) map[string]any
+	PurgeUpdatePayload func(id uint64, tag int64) map[string]any
+	IsOIDC             bool
+}
+
+func volVerifyRBACEnforcement(t *testing.T, spec volRBACVerifySpec) {
+	t.Helper()
+	t.Logf("[rbac:%s] UI test accounts (password=<userid>pwd): %smgr, %sops, %sfin, %scs, %sro, %scombo, %snone, %sintake, %ssteward, %spurger, %sm2m, %smerge, %sexpperm, %sexprole",
+		spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic,
+		spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic, spec.Mnemonic)
+
+	loginAs := func(userID string) *volHTTPClient {
+		c := newVolHTTPClient(t, spec.BaseURL, spec.Mnemonic)
+		if spec.IsOIDC {
+			c.loginOIDC(t, userID)
+		} else {
+			c.login(t, userID, volPasswordFor(userID))
+		}
+		return c
+	}
+
+	checkClient := loginAs(spec.Mnemonic + "s")
+	infoResp, err := checkClient.client.Get(fmt.Sprintf("%s/api/%s/info", spec.BaseURL, spec.Mnemonic))
+	require.NoError(t, err)
+	infoRaw, _ := io.ReadAll(infoResp.Body)
+	infoResp.Body.Close()
+	if infoResp.StatusCode != http.StatusOK {
+		return
+	}
+	var info map[string]any
+	if json.Unmarshal(infoRaw, &info) != nil {
+		return
+	}
+	rbacMode, _ := info["RBACMode"].(string)
+	if !strings.EqualFold(rbacMode, core.RBAC_MODE_ENFORCE) {
+		t.Logf("[rbac:%s] RBACMode=%q (not enforce); skipping 403 assertions", spec.Mnemonic, rbacMode)
+		return
+	}
+
+	fetchSchema := func(c *volHTTPClient) (map[string]any, string) {
+		sCode, sRaw, hdr := c.getWithHeaders(t, "agent", "da/schema")
+		require.Equal(t, http.StatusOK, sCode, "GET da/schema failed: %s", string(sRaw))
+		var schemaMap map[string]any
+		require.NoError(t, json.Unmarshal(unwrapEnvelopeData(sRaw), &schemaMap))
+		return schemaMap, hdr.Get("ETag")
+	}
+
+	schemaActions := func(schemaMap map[string]any, entity string) ([]string, bool) {
+		rawEntry, ok := schemaMap[entity]
+		if !ok || rawEntry == nil {
+			return nil, false
+		}
+		entryMap, ok := rawEntry.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		rawActions, ok := entryMap["actions"].([]any)
+		if !ok {
+			return []string{}, true
+		}
+		actions := make([]string, 0, len(rawActions))
+		for _, a := range rawActions {
+			if s, ok := a.(string); ok {
+				actions = append(actions, s)
+			}
+		}
+		return actions, true
+	}
+
+	// 1. Manager: full domain CRUD + non-empty ETag
+	mgrClient := loginAs(spec.Mnemonic + "mgr")
+	code, raw := mgrClient.get(t, spec.DomainMod, spec.PrimaryPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET for %smgr: %s", spec.Mnemonic, string(raw))
+	mgrSchema, mgrETag := fetchSchema(mgrClient)
+	mgrActions, ok := schemaActions(mgrSchema, spec.PrimaryEntity)
+	require.True(t, ok, "expected %s in mgr schema", spec.PrimaryEntity)
+	assert.Equal(t, []string{"READ", "CREATE", "UPDATE", "DELETE"}, mgrActions)
+	assert.NotEmpty(t, mgrETag, "expected ETag from da/schema for mgr")
+
+	// 2. Ops role: ops Read/Write allowed, fin write & deletes denied
+	opsClient := loginAs(spec.Mnemonic + "ops")
+	code, raw = opsClient.get(t, spec.DomainMod, spec.OpsOnlyReadPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %sops: %s", spec.OpsOnlyReadPath, spec.Mnemonic, string(raw))
+	if spec.FinOnlyReadPath != "" {
+		code, _ = opsClient.get(t, spec.DomainMod, spec.FinOnlyReadPath+"?limit=1")
+		assert.Equal(t, http.StatusForbidden, code, "expected 403 GET %s for %sops", spec.FinOnlyReadPath, spec.Mnemonic)
+	}
+	code, _ = opsClient.post(t, spec.DomainMod, spec.FinOnlyWritePath, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 POST %s for %sops", spec.FinOnlyWritePath, spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, opsClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+
+	// 3. Finance role: fin Read allowed, ops-only Read & deletes denied
+	finClient := loginAs(spec.Mnemonic + "fin")
+	code, raw = finClient.get(t, spec.DomainMod, spec.FinOnlyWritePath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %sfin: %s", spec.FinOnlyWritePath, spec.Mnemonic, string(raw))
+	code, _ = finClient.get(t, spec.DomainMod, spec.OpsOnlyReadPath+"?limit=1")
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 GET %s for %sfin", spec.OpsOnlyReadPath, spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, finClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+
+	// 4. CS / Ward role: read-only billing/charge + SR + implicit UserGroup read
+	csClient := loginAs(spec.Mnemonic + "cs")
+	code, raw = csClient.get(t, spec.DomainMod, spec.CSReadOnlyPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %scs: %s", spec.CSReadOnlyPath, spec.Mnemonic, string(raw))
+	code, _ = csClient.post(t, spec.DomainMod, spec.CSReadOnlyPath, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 POST %s for %scs", spec.CSReadOnlyPath, spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, csClient.del(t, spec.DomainMod, spec.CSReadOnlyPath+"/999999"))
+	code, _ = csClient.get(t, "core", "sr?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET core/sr for %scs", spec.Mnemonic)
+	code, _ = csClient.get(t, "core", "ug?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET core/ug (implicit SR-reader grant) for %scs", spec.Mnemonic)
+
+	// 5. Auditor (ro): global read-only + salted ETag distinct from mgr
+	roClient := loginAs(spec.Mnemonic + "ro")
+	code, raw = roClient.get(t, spec.DomainMod, spec.PrimaryPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET for %sro (AUDITOR): %s", spec.Mnemonic, string(raw))
+	code, _ = roClient.post(t, spec.DomainMod, spec.PrimaryPath, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 POST for read-only %sro", spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, roClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+	roSchema, roETag := fetchSchema(roClient)
+	roActions, ok := schemaActions(roSchema, spec.PrimaryEntity)
+	require.True(t, ok, "expected %s in ro schema", spec.PrimaryEntity)
+	assert.Equal(t, []string{"READ"}, roActions)
+	assert.NotEmpty(t, roETag, "expected ETag from da/schema for ro")
+	assert.NotEqual(t, mgrETag, roETag, "expected distinct per-user/permHash salted ETag between mgr and ro")
+
+	// 6. Combined multi-role user (ops + fin URA union): both ops & fin entities allowed, delete denied
+	comboClient := loginAs(spec.Mnemonic + "combo")
+	code, raw = comboClient.get(t, spec.DomainMod, spec.OpsOnlyReadPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %scombo: %s", spec.OpsOnlyReadPath, spec.Mnemonic, string(raw))
+	code, raw = comboClient.get(t, spec.DomainMod, spec.FinOnlyWritePath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %scombo: %s", spec.FinOnlyWritePath, spec.Mnemonic, string(raw))
+	comboSchema, _ := fetchSchema(comboClient)
+	comboFinActions, ok := schemaActions(comboSchema, spec.FinOnlyWriteEntity)
+	require.True(t, ok, "expected %s in combo schema", spec.FinOnlyWriteEntity)
+	assert.Equal(t, []string{"READ", "CREATE", "UPDATE"}, comboFinActions)
+	assert.Equal(t, http.StatusForbidden, comboClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+
+	// 7. Single-verb RBAC lifecycle across INTAKE_CLERK (R+C), DATA_STEWARD (R+U), and RECORDS_PURGER (R+D)
+	tag := time.Now().UTC().UnixNano() % 100000000
+	intakeClient := loginAs(spec.Mnemonic + "intake")
+	intakeSchema, _ := fetchSchema(intakeClient)
+	intakeActions, ok := schemaActions(intakeSchema, spec.PrimaryEntity)
+	require.True(t, ok, "expected %s in intake schema", spec.PrimaryEntity)
+	assert.Equal(t, []string{"READ", "CREATE"}, intakeActions)
+	code, _ = intakeClient.get(t, "core", "ug?limit=1")
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 GET core/ug for non-SR %sintake", spec.Mnemonic)
+	code, _ = intakeClient.get(t, spec.DomainMod, spec.PrimaryPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %sintake", spec.PrimaryPath, spec.Mnemonic)
+	code, raw = intakeClient.post(t, spec.DomainMod, spec.PrimaryPath, spec.CreatePayload(tag))
+	require.Contains(t, volWriteOKStatuses, code, "expected create allowed for %sintake on %s: %s", spec.Mnemonic, spec.PrimaryPath, string(raw))
+	smokeID := extractIDFromJSON(raw)
+	require.NotZero(t, smokeID, "expected created ID from %sintake", spec.Mnemonic)
+	code, _ = intakeClient.post(t, spec.DomainMod, fmt.Sprintf("%s/%d", spec.PrimaryPath, smokeID), spec.UpdatePayload(smokeID, tag))
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 UPDATE for create-only %sintake", spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, intakeClient.del(t, spec.DomainMod, fmt.Sprintf("%s/%d", spec.PrimaryPath, smokeID)))
+
+	stewardClient := loginAs(spec.Mnemonic + "steward")
+	stewardSchema, _ := fetchSchema(stewardClient)
+	stewardActions, ok := schemaActions(stewardSchema, spec.PrimaryEntity)
+	require.True(t, ok, "expected %s in steward schema", spec.PrimaryEntity)
+	assert.Equal(t, []string{"READ", "UPDATE"}, stewardActions)
+	code, _ = stewardClient.get(t, spec.DomainMod, spec.PrimaryPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %ssteward", spec.PrimaryPath, spec.Mnemonic)
+	code, _ = stewardClient.post(t, spec.DomainMod, spec.PrimaryPath, spec.CreatePayload(tag+1))
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 CREATE for update-only %ssteward", spec.Mnemonic)
+	code, raw = stewardClient.post(t, spec.DomainMod, fmt.Sprintf("%s/%d", spec.PrimaryPath, smokeID), spec.UpdatePayload(smokeID, tag+2))
+	assert.Equal(t, http.StatusOK, code, "expected 200 UPDATE for %ssteward: %s", spec.Mnemonic, string(raw))
+	assert.Equal(t, http.StatusForbidden, stewardClient.del(t, spec.DomainMod, fmt.Sprintf("%s/%d", spec.PrimaryPath, smokeID)))
+
+	purgePath := spec.PurgePath
+	if purgePath == "" {
+		purgePath = spec.PrimaryPath
+	}
+	purgeEntity := spec.PurgeEntity
+	if purgeEntity == "" {
+		purgeEntity = spec.PrimaryEntity
+	}
+	purgeID := smokeID
+	purgeUpd := spec.UpdatePayload
+	if purgePath != spec.PrimaryPath {
+		pCode, pRaw := mgrClient.post(t, spec.DomainMod, purgePath, spec.PurgeCreatePayload(tag))
+		require.Contains(t, volWriteOKStatuses, pCode, "expected mgr create on %s for purge check: %s", purgePath, string(pRaw))
+		purgeID = extractIDFromJSON(pRaw)
+		require.NotZero(t, purgeID, "expected created purge target ID on %s", purgePath)
+		purgeUpd = spec.PurgeUpdatePayload
+	}
+
+	purgerClient := loginAs(spec.Mnemonic + "purger")
+	purgerSchema, _ := fetchSchema(purgerClient)
+	purgerActions, ok := schemaActions(purgerSchema, purgeEntity)
+	require.True(t, ok, "expected %s in purger schema", purgeEntity)
+	assert.Equal(t, []string{"READ", "DELETE"}, purgerActions)
+	code, _ = purgerClient.get(t, spec.DomainMod, purgePath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for %spurger", purgePath, spec.Mnemonic)
+	code, _ = purgerClient.post(t, spec.DomainMod, purgePath, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 CREATE for delete-only %spurger", spec.Mnemonic)
+	code, _ = purgerClient.post(t, spec.DomainMod, fmt.Sprintf("%s/%d", purgePath, purgeID), purgeUpd(purgeID, tag+3))
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 UPDATE for delete-only %spurger", spec.Mnemonic)
+	assert.Equal(t, http.StatusOK, purgerClient.del(t, spec.DomainMod, fmt.Sprintf("%s/%d", purgePath, purgeID)))
+
+	// 8. Pure M2M User.Roles user (zero URAs): direct core.user_role authorization works
+	m2mClient := loginAs(spec.Mnemonic + "m2m")
+	code, raw = m2mClient.get(t, spec.DomainMod, spec.OpsOnlyReadPath+"?limit=1")
+	assert.Equal(t, http.StatusOK, code, "expected 200 GET %s for direct-M2M %sm2m: %s", spec.OpsOnlyReadPath, spec.Mnemonic, string(raw))
+	code, _ = m2mClient.post(t, spec.DomainMod, spec.FinOnlyWritePath, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, code, "expected 403 POST %s for %sm2m", spec.FinOnlyWritePath, spec.Mnemonic)
+	assert.Equal(t, http.StatusForbidden, m2mClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+
+	// 9. Cross-source M2M (INTAKE_CLERK R+C) + URA (DATA_STEWARD R+U) same-entity verb merge (R+C+U, no D)
+	mergeClient := loginAs(spec.Mnemonic + "merge")
+	mergeSchema, _ := fetchSchema(mergeClient)
+	mergeActions, ok := schemaActions(mergeSchema, spec.PrimaryEntity)
+	require.True(t, ok, "expected %s in merge schema", spec.PrimaryEntity)
+	assert.Equal(t, []string{"READ", "CREATE", "UPDATE"}, mergeActions)
+	assert.Equal(t, http.StatusForbidden, mergeClient.del(t, spec.DomainMod, spec.PrimaryPath+"/999999"))
+
+	// 10. Zero effective permissions: RESTRICTED_USER, expired/future RolePermissions, expired Role
+	for _, zeroSuffix := range []string{"none", "expperm", "exprole"} {
+		zeroUser := spec.Mnemonic + zeroSuffix
+		zc := loginAs(zeroUser)
+		code, _ = zc.get(t, spec.DomainMod, spec.PrimaryPath+"?limit=1")
+		assert.Equal(t, http.StatusForbidden, code, "expected 403 GET %s for zero-effective %s", spec.PrimaryPath, zeroUser)
+		code, _ = zc.get(t, "core", "sr?limit=1")
+		assert.Equal(t, http.StatusForbidden, code, "expected 403 GET core/sr for zero-effective %s", zeroUser)
+		code, _ = zc.get(t, "core", "ug?limit=1")
+		assert.Equal(t, http.StatusForbidden, code, "expected 403 GET core/ug for zero-effective %s", zeroUser)
+		zSchema, _ := fetchSchema(zc)
+		_, present := schemaActions(zSchema, spec.PrimaryEntity)
+		assert.False(t, present, "expected %s omitted from da/schema for zero-effective %s", spec.PrimaryEntity, zeroUser)
+	}
 }
 
 type volSubCatSpec struct {
@@ -1340,6 +2053,8 @@ func volVerifyNegativeAuthUsers(t *testing.T, baseURL, mnemonic, domicile, domai
 	expUserID := mnemonic + "expu"
 	expUserPwd := volPasswordFor(expUserID)
 	if volFindUser(tCtx, coreMod, expUserID) == nil {
+		expPwdHash, hashErr := common.HashPassword(expUserPwd)
+		require.Nil(t, hashErr, "hash password %s failed", expUserID)
 		payload := map[string]any{
 			"UserId":       expUserID,
 			"FirstName":    "Expired",
@@ -1351,7 +2066,7 @@ func volVerifyNegativeAuthUsers(t *testing.T, baseURL, mnemonic, domicile, domai
 			"Till":         yesterday.Format(time.RFC3339),
 			"Passwords": []map[string]any{
 				{
-					"PasswordHash": common.HashWithSHA256(expUserPwd),
+					"PasswordHash": expPwdHash,
 					"Since":        today.Format(time.RFC3339),
 				},
 			},
@@ -1369,6 +2084,8 @@ func volVerifyNegativeAuthUsers(t *testing.T, baseURL, mnemonic, domicile, domai
 	if volFindUser(tCtx, coreMod, expPwdUserID) == nil {
 		pwdSince := today.AddDate(0, 0, -120)
 		pwdTill := today.AddDate(0, 0, -30)
+		expPwdHash, hashErr := common.HashPassword(expPwd)
+		require.Nil(t, hashErr, "hash password %s failed", expPwdUserID)
 		payload := map[string]any{
 			"UserId":       expPwdUserID,
 			"FirstName":    "Expired",
@@ -1380,7 +2097,7 @@ func volVerifyNegativeAuthUsers(t *testing.T, baseURL, mnemonic, domicile, domai
 			"Till":         futureTill.Format(time.RFC3339),
 			"Passwords": []map[string]any{
 				{
-					"PasswordHash": common.HashWithSHA256(expPwd),
+					"PasswordHash": expPwdHash,
 					"Since":        pwdSince.Format(time.RFC3339),
 					"Till":         pwdTill.Format(time.RFC3339),
 				},
@@ -1596,11 +2313,14 @@ func runHCPayerVolumeSuite(t *testing.T, mnemonic, tenantName, brandName, domain
 	})
 
 	coreUsers := volCoreUserSpecs(mnemonic, "INDIA", "TN,KA,KL,AP,DL,UP,HR,PB,MH,GJ,RJ,WB,OR", "", "", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER"})
+	rbacUsers := volRBACUITestUsers(mnemonic, domain, "INDIA", "TN,KA,KL,AP,DL,UP,HR,PB,MH,GJ,RJ,WB,OR", "", "", tenantSince, now, "CLAIMS_ADJUDICATOR", "CS_MANAGER")
 	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 100, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "CLAIMS_ADJUDICATOR", "AUDITOR"}, 24)
 	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, rbacUsers...)
 	allUsers = append(allUsers, cohortUsers...)
 
-	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	userIDs, roleIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionRolePermissions(t, adminHC, roleIDs, volHCPayerRolePermissions(), tenantSince)
 	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
 		[]volUserGroupSpec{
 			{Code: "CLAIMS_ADJ", Name: "Claims Adjudication Desk", Description: "Reviews medical claims, pre-authorizations, and denial appeals.", Strategy: coremodel.GroupStrategyRandom},
@@ -1852,7 +2572,41 @@ func runHCPayerVolumeSuite(t *testing.T, mnemonic, tenantName, brandName, domain
 	code, _ = multiClient.execOLAPTool(t, "claims_analysis", map[string]any{"group_by": []string{"status"}}, "H2 2025", "NORTH", "MANAGER")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s NORTH H2 2025", multiUser.UserID)
 
-	// 7. Negative Auth Tests (Expired User & Expired Password for local; Expired User SSO rejection for oidc)
+	// 7. RBAC Enforcement Smoke Check & UI-Testable Roles Summary
+	volVerifyRBACEnforcement(t, volRBACVerifySpec{
+		BaseURL:            baseURL,
+		Mnemonic:           mnemonic,
+		DomainMod:          "hcpayer",
+		PrimaryPath:        "subscriber",
+		PrimaryEntity:      "Subscriber",
+		OpsOnlyReadPath:    "a",
+		FinOnlyReadPath:    "prb",
+		FinOnlyWritePath:   "prb",
+		FinOnlyWriteEntity: "PremiumBill",
+		CSReadOnlyPath:     "prb",
+		CreatePayload: func(tag int64) map[string]any {
+			return map[string]any{
+				"MemberNumber": fmt.Sprintf("RBAC-SUB-%d", tag),
+				"FirstName":    "RBAC",
+				"LastName":     "SmokeMember",
+				"Sex":          "F",
+				"DateOfBirth":  "1992-05-15T00:00:00Z",
+				"IdType":       "PAN",
+				"IdValue":      fmt.Sprintf("RBSUB%04dZ", tag%10000),
+				"Email":        fmt.Sprintf("rbac.%d@%s", tag, domain),
+				"Since":        now.Format(time.RFC3339),
+			}
+		},
+		UpdatePayload: func(id uint64, tag int64) map[string]any {
+			return map[string]any{
+				"Id":    id,
+				"Email": fmt.Sprintf("rbac.upd.%d@%s", tag, domain),
+			}
+		},
+		IsOIDC: isOIDC,
+	})
+
+	// 8. Negative Auth Tests (Expired User & Expired Password for local; Expired User SSO rejection for oidc)
 	if isOIDC {
 		sysCtx := core.GetSysContext()
 		tCtx, cerr := modules.InitializeContextForTenant(core.WithIdentity(sysCtx, mnemonic, core.GetSysUserId(), "en_US"), mnemonic, time.Now().UTC())
@@ -1939,11 +2693,14 @@ func TestVolumes_FINRBank(t *testing.T) {
 	})
 
 	coreUsers := volCoreUserSpecs(mnemonic, "INDIA", "TN,KA,KL,AP,MH,GJ,DL,WB", "CHN01,BLR01,KOC01,VIZ01,MUM01,AMD01,DEL01,KOL01", "", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER"})
+	rbacUsers := volRBACUITestUsers(mnemonic, domain, "INDIA", "TN,KA,KL,AP,MH,GJ,DL,WB", "CHN01,BLR01,KOC01,VIZ01,MUM01,AMD01,DEL01,KOL01", "", tenantSince, now, "BRANCH_OFFICER", "CS_MANAGER")
 	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 200, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "CS_MANAGER", "BRANCH_OFFICER", "AUDITOR"}, 24)
 	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, rbacUsers...)
 	allUsers = append(allUsers, cohortUsers...)
 
-	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	userIDs, roleIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionRolePermissions(t, adminHC, roleIDs, volFINRBankRolePermissions(), tenantSince)
 	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
 		[]volUserGroupSpec{
 			{Code: "RETAIL_OPS", Name: "Retail Banking Operations", Description: "Handles savings, checking, and term deposit servicing requests.", Strategy: coremodel.GroupStrategyRandom},
@@ -2095,7 +2852,38 @@ func TestVolumes_FINRBank(t *testing.T) {
 	code, _ = multiClient.execOLAPTool(t, "accounts_analysis", map[string]any{"group_by": []string{"status"}, "states": "DL"}, "2024", "NORTH", "")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s NORTH/DL 2024", multiUser.UserID)
 
-	// 7. Negative Auth Tests (Expired User & Expired Password)
+	// 7. RBAC Enforcement Smoke Check & UI-Testable Roles Summary
+	volVerifyRBACEnforcement(t, volRBACVerifySpec{
+		BaseURL:            baseURL,
+		Mnemonic:           mnemonic,
+		DomainMod:          "finrbank",
+		PrimaryPath:        "customer",
+		PrimaryEntity:      "Customer",
+		OpsOnlyReadPath:    "n",
+		FinOnlyReadPath:    "rs",
+		FinOnlyWritePath:   "rs",
+		FinOnlyWriteEntity: "RepaymentSchedule",
+		CSReadOnlyPath:     "rs",
+		CreatePayload: func(tag int64) map[string]any {
+			return map[string]any{
+				"CIF":         fmt.Sprintf("RBAC-CIF-%d", tag),
+				"FirstName":   "RBAC",
+				"LastName":    "SmokeCustomer",
+				"Sex":         "M",
+				"DateOfBirth": "1990-08-20T00:00:00Z",
+				"Email":       fmt.Sprintf("rbac.%d@%s", tag, domain),
+				"Since":       now.Format(time.RFC3339),
+			}
+		},
+		UpdatePayload: func(id uint64, tag int64) map[string]any {
+			return map[string]any{
+				"Id":    id,
+				"Email": fmt.Sprintf("rbac.upd.%d@%s", tag, domain),
+			}
+		},
+	})
+
+	// 8. Negative Auth Tests (Expired User & Expired Password)
 	volVerifyNegativeAuthUsers(t, baseURL, mnemonic, domicile, domain, tenantSince)
 }
 
@@ -2160,11 +2948,14 @@ func TestVolumes_HCProvider(t *testing.T) {
 	})
 
 	coreUsers := volCoreUserSpecs(mnemonic, "US", "NY,NJ,PA,CA,WA,TX,FL", "", "FAC-NY1,FAC-NJ1,FAC-CA1,FAC-TX1,FAC-FL1", tenantSince, now, []string{"MANAGER", "FINANCE_ANALYST", "WARD_SUPERVISOR"})
+	rbacUsers := volRBACUITestUsers(mnemonic, domain, "US", "NY,NJ,PA,CA,WA,TX,FL", "", "FAC-NY1,FAC-NJ1,FAC-CA1,FAC-TX1,FAC-FL1", tenantSince, now, "CLINICAL_LEAD", "WARD_SUPERVISOR")
 	cohortUsers := volGenerateCohortUsers(rng, domicile, domain, 300, tenantSince, now, scopes, []string{"MANAGER", "FINANCE_ANALYST", "WARD_SUPERVISOR", "CLINICAL_LEAD", "AUDITOR"}, 24)
 	allUsers := append(coreUsers, execUser, multiUser, stitchUser, histUser, dualModeUser, localUser)
+	allUsers = append(allUsers, rbacUsers...)
 	allUsers = append(allUsers, cohortUsers...)
 
-	userIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	userIDs, roleIDs := volProvisionScopesAndUsers(t, adminHC, scopes, allUsers, tenantSince)
+	volProvisionRolePermissions(t, adminHC, roleIDs, volHCProviderRolePermissions(), tenantSince)
 	volProvisionOpsData(t, adminHC, hc, rng, mnemonic, tenantSince, now, allUsers, userIDs,
 		[]volUserGroupSpec{
 			{Code: "PATIENT_ACCESS", Name: "Patient Access & Scheduling", Description: "Coordinates patient registration, referrals, and OPD/telehealth scheduling.", Strategy: coremodel.GroupStrategyRandom},
@@ -2314,6 +3105,57 @@ func TestVolumes_HCProvider(t *testing.T) {
 	code, _ = multiClient.execOLAPTool(t, "clinical_revenue_analysis", map[string]any{"group_by": []string{"facility_code"}, "states": "TX"}, "2024", "SOUTH", "")
 	assert.Equal(t, http.StatusForbidden, code, "expected 403 Forbidden for %s SOUTH/TX 2024", multiUser.UserID)
 
-	// 7. Negative Auth Tests (Expired User & Expired Password)
+	// 7. RBAC Enforcement Smoke Check & UI-Testable Roles Summary
+	volVerifyRBACEnforcement(t, volRBACVerifySpec{
+		BaseURL:            baseURL,
+		Mnemonic:           mnemonic,
+		DomainMod:          "hcprovider",
+		PrimaryPath:        "patient",
+		PrimaryEntity:      "Patient",
+		OpsOnlyReadPath:    "e",
+		FinOnlyReadPath:    "", // ops CLINICAL_LEAD has read on CareRateSheet/ServiceItem/TreatmentPackage*
+		FinOnlyWritePath:   "crs",
+		FinOnlyWriteEntity: "CareRateSheet",
+		CSReadOnlyPath:     "echg",
+		CreatePayload: func(tag int64) map[string]any {
+			return map[string]any{
+				"MRN":         fmt.Sprintf("RBAC-MRN-%d", tag),
+				"FirstName":   "RBAC",
+				"LastName":    "SmokePatient",
+				"Sex":         "F",
+				"Gender":      "Female",
+				"DateOfBirth": "1994-03-10T00:00:00Z",
+				"IdType":      "DRIVERS_LICENSE",
+				"IdValue":     fmt.Sprintf("RBUS%06d", tag%1000000),
+				"Email":       fmt.Sprintf("rbac.%d@%s", tag, domain),
+				"Since":       now.Format(time.RFC3339),
+			}
+		},
+		UpdatePayload: func(id uint64, tag int64) map[string]any {
+			return map[string]any{
+				"Id":    id,
+				"Email": fmt.Sprintf("rbac.upd.%d@%s", tag, domain),
+			}
+		},
+		PurgePath:   "si",
+		PurgeEntity: "ServiceItem",
+		PurgeCreatePayload: func(tag int64) map[string]any {
+			return map[string]any{
+				"ServiceCode":     fmt.Sprintf("RBAC-SI-%d", tag),
+				"ServiceName":     "RBAC Smoke Service",
+				"ServiceCategory": "OPD_CONSULT",
+				"Department":      "Admin",
+				"Since":           now.Format(time.RFC3339),
+			}
+		},
+		PurgeUpdatePayload: func(id uint64, tag int64) map[string]any {
+			return map[string]any{
+				"Id":          id,
+				"ServiceName": fmt.Sprintf("RBAC Smoke Updated %d", tag),
+			}
+		},
+	})
+
+	// 8. Negative Auth Tests (Expired User & Expired Password)
 	volVerifyNegativeAuthUsers(t, baseURL, mnemonic, domicile, domain, tenantSince)
 }

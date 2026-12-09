@@ -36,7 +36,7 @@ export default function ProjectionGridView({
     onBatchUpdate = null,
     currentSort = ''
 }) {
-    const { formatDate } = useI18n();
+    const { formatDate, resolveGridLabel, formatGridValue } = useI18n();
     const [selectedRow, setSelectedRow] = useState(null);
     const [columnSelectorOpen, setColumnSelectorOpen] = useState(false);
     const [loadingEntity, setLoadingEntity] = useState(null);
@@ -48,6 +48,37 @@ export default function ProjectionGridView({
         if (pagedData && Array.isArray(pagedData.records)) return pagedData.records;
         return [];
     }, [rows, pagedData]);
+
+    const columnMetaMap = useMemo(() => {
+        const map = new Map();
+        const metaCols = pagedData?.columns || pagedData?.Columns || (!Array.isArray(rows) ? (rows?.columns || rows?.Columns) : null) || [];
+        if (Array.isArray(metaCols)) {
+            metaCols.forEach(c => {
+                if (c && typeof c === 'object' && c.field) {
+                    map.set(c.field, c);
+                }
+            });
+        }
+        return map;
+    }, [pagedData, rows]);
+
+    const getColumnLabel = (col) => {
+        const meta = columnMetaMap.get(col);
+        if (meta?.i18n_key) {
+            return resolveGridLabel(meta.i18n_key, col);
+        }
+        const rootSchema = rootEntity ? (getCachedTableSchema(rootEntity) || getCachedTableSchema(`${rootEntity}s`)) : null;
+        if (col.includes('.')) {
+            const [rel, fld] = col.split('.');
+            return `${resolveGridLabel(rel, rel)}: ${resolveGridLabel(fld, fld)}`;
+        }
+        if (rootSchema?.typeName && rootSchema.typeName.includes('.') && !col.includes('_')) {
+            const [pkg, typ] = rootSchema.typeName.split('.');
+            const schemaName = pkg.replace(/model$/i, '');
+            return resolveGridLabel(`${schemaName}.${typ}.${col}`, col);
+        }
+        return resolveGridLabel(col, col);
+    };
 
     // 2. Resolve pagination telemetry (from pagedData or rows object, or client-side fallback)
     const serverPagination = useMemo(() => {
@@ -461,27 +492,36 @@ export default function ProjectionGridView({
             );
         }
 
-        if (typeof val === 'boolean') {
+        const colMeta = columnMetaMap.get(col);
+
+        if (typeof val === 'boolean' || colMeta?.go_type === 'bool') {
+            const boolVal = typeof val === 'boolean' ? val : String(val).toLowerCase() === 'true';
             return (
                 <span style={{
                     padding: '2px 6px',
                     borderRadius: '4px',
                     fontSize: '11px',
                     fontWeight: 600,
-                    background: val ? 'var(--success-bg, #dcfce7)' : 'var(--danger-bg, #fee2e2)',
-                    color: val ? 'var(--success-text, #15803d)' : 'var(--danger-text, #b91c1c)'
+                    background: boolVal ? 'var(--success-bg, #dcfce7)' : 'var(--danger-bg, #fee2e2)',
+                    color: boolVal ? 'var(--success-text, #15803d)' : 'var(--danger-text, #b91c1c)'
                 }}>
-                    {val ? 'TRUE' : 'FALSE'}
+                    {formatGridValue(boolVal, 'bool')}
                 </span>
             );
         }
 
+        if (colMeta?.go_type) {
+            const formatted = formatGridValue(val, colMeta.go_type);
+            const isNum = ['int64', 'int32', 'int', 'uint64', 'uint32', 'uint', 'float64', 'float32', 'decimal'].includes(colMeta.go_type.toLowerCase());
+            return isNum ? <span style={{ fontFamily: 'monospace' }}>{formatted}</span> : formatted;
+        }
+
         if (typeof val === 'number') {
-            return <span style={{ fontFamily: 'monospace' }}>{val.toLocaleString()}</span>;
+            return <span style={{ fontFamily: 'monospace' }}>{formatGridValue(val, 'float64')}</span>;
         }
 
         if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}(T|\b)/.test(val)) {
-            return formatDate ? formatDate(val) : val;
+            return formatGridValue(val, 'date');
         }
 
         if (typeof val === 'object') {
@@ -591,7 +631,7 @@ export default function ProjectionGridView({
                                         onChange={() => toggleColumn(col)}
                                     />
                                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {formatFieldLabel(col)} ({col})
+                                        {getColumnLabel(col)} ({col})
                                     </span>
                                 </label>
                             ))}
@@ -624,7 +664,7 @@ export default function ProjectionGridView({
                                         title={`Click to sort by ${col}`}
                                     >
                                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                            {formatFieldLabel(col)}
+                                            {getColumnLabel(col)}
                                             <span style={{ fontSize: '10px', color: (isSortedAsc || isSortedDesc) ? 'var(--accent, #1d4ed8)' : 'var(--text-muted)' }}>
                                                 {isSortedAsc ? '▲' : isSortedDesc ? '▼' : '⇅'}
                                             </span>
@@ -777,7 +817,7 @@ export default function ProjectionGridView({
                                 }}
                             >
                                 <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748b)', fontWeight: 600 }}>
-                                    {formatFieldLabel(key)} <span style={{ fontFamily: 'monospace' }}>({key})</span>
+                                    {getColumnLabel(key)} <span style={{ fontFamily: 'monospace' }}>({key})</span>
                                 </div>
                                 <div style={{ marginTop: '4px', fontSize: '12.5px', wordBreak: 'break-word' }}>
                                     {formatCellValue(key, val, selectedRow.data)}

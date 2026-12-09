@@ -93,6 +93,12 @@ export default function OlapAgentWindow({ tenant, user, entitlements }) {
 
   const chatEndRef = useRef(null);
 
+  // Sync document title to active tenant mnemonic: <mnemonic>:valluvapp - TheApp
+  useEffect(() => {
+    const cleanMnemonic = (tenant || '').trim().toLowerCase();
+    document.title = cleanMnemonic ? `${cleanMnemonic}:valluvapp - TheApp` : 'valluvapp - TheApp';
+  }, [tenant]);
+
   // Sync olapTheme to document data-theme attribute
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', olapTheme);

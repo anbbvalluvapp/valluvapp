@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"embed"
 	"encoding/json"
 	"flag"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"valluvapp/shared"
 )
 
 var (
@@ -34,27 +37,51 @@ var (
 var distFS embed.FS
 
 func main() {
+	loadedEnvPath := ""
+	envNames := []string{"local.env", "vappu.env"}
+	if custom := strings.TrimSpace(os.Getenv("VAPP_LOCAL_ENV")); custom != "" {
+		envNames = []string{custom}
+	}
+	for _, name := range envNames {
+		if p, err := shared.LoadEnvFromFile(".", name, nil); err == nil {
+			loadedEnvPath = p
+			break
+		}
+	}
+	registerOllamaFlags()
+
 	uiPort := flag.String("uiPort", getEnv("VAPP_UI_PORT", "11080"), "Port for serving embedded user interface")
-	aiPort := flag.String("aiPort", getEnv("VAPP_AI_PORT", DefaultOllamaPort), "Port for local Gemma4 MoE daemon")
+	aiPort := flag.String("aiPort", getEnv("VAPP_AI_PORT", DefaultOllamaPort), "Port for local Ollama daemon")
 	serverURL := flag.String("serverUrl", getEnv("VAPP_SERVER_URL", "http://127.0.0.1:8000"), "Central server base URL")
 	remote := flag.Bool("remote", false, "Force REMOTE mode (direct integration with backend agentmodule at serverUrl)")
-	local := flag.Bool("local", false, "Force LOCAL mode (runs on-device Gemma4 MoE model with Ollama)")
+	local := flag.Bool("local", false, "Force LOCAL mode (runs on-device Ollama model)")
 	ollama := flag.Bool("ollama", getEnvBool("VAPP_OLLAMA", false), "Use ollama in local mode (env: VAPP_OLLAMA, default: false)")
-	modelId := flag.String("modelId", getEnv("VAPP_MODEL_ID", DefaultOllamaModel), "Ollama model identifier")
-	tenantsDir := flag.String("tenantsDir", "", "Custom folder for external per-tenant CSS overrides (default: ./tenantthemes in execution folder)")
+	modelId := flag.String("modelId", getEnv("VAPP_MODEL_ID", getEnv("VAPP_LLM_MODEL", DefaultOllamaModel)), "Shared local Ollama model identifier (env: VAPP_MODEL_ID / VAPP_LLM_MODEL)")
+	dataModelId := flag.String("dataModelId", "", "DataAgent local model identifier override (env: VAPP_DATA_LLM_MODEL)")
+	olapModelId := flag.String("olapModelId", "", "AnalyticAgent local model identifier override (env: VAPP_OLAP_LLM_MODEL)")
+	tenantsDir := flag.String("tenantsDir", "", "Custom folder for external per-tenant CSS overrides (auto-discovers tenants/<mnemonic>/theme.css)")
+	tlsCaFile := flag.String("tlsCaFile", getEnv("VAPP_TLS_CA_FILE", ""), "Optional CA PEM file for trusting self-signed central server certificates (env: VAPP_TLS_CA_FILE)")
+	tlsCertFile := flag.String("tlsCertFile", getEnv("VAPP_TLS_CLIENT_CERT_FILE", ""), "Optional client certificate PEM for mTLS to central server (env: VAPP_TLS_CLIENT_CERT_FILE)")
+	tlsKeyFile := flag.String("tlsKeyFile", getEnv("VAPP_TLS_CLIENT_KEY_FILE", ""), "Optional client private key PEM for mTLS to central server (env: VAPP_TLS_CLIENT_KEY_FILE)")
 
 	flag.Usage = func() {
-		fmt.Printf("ValluvApp Desktop Host (vappu.exe v%s)\n\n", Version)
+		fmt.Printf("ValluvApp Desktop Host (vappu v%s)\n\n", Version)
 		fmt.Printf("Usage: %s [flags]\n\n", filepath.Base(os.Args[0]))
+		fmt.Println("Precedence: CLI flags > OS environment > .env file (local.env / vappu.env / VAPP_LOCAL_ENV via shared.LoadEnvFromFile)")
 		fmt.Println("Flags:")
 		fmt.Println("  -remote         Direct integration with backend agentmodule at serverUrl (default)")
-		fmt.Println("  -local          Run Gemma4 MoE model locally on device with Ollama (requires 16GB+ RAM)")
-		fmt.Println("  -ollama         Alias for -local (runs Gemma4 MoE model locally with Ollama)")
-		fmt.Println("  -serverUrl      Central server URL (default: http://127.0.0.1:8000)")
-		fmt.Println("  -uiPort         Port for embedded web UI (default: 11080)")
-		fmt.Println("  -aiPort         Port for local AI daemon (default: 11180)")
-		fmt.Println("  -modelId        Identifier of the model (default: " + DefaultOllamaModel + ")")
-		fmt.Println("  -tenantsDir     Fallback directory for per-tenant CSS if tenantthemes/ is not in execution folder")
+		fmt.Println("  -local          Run DataAgent & AnalyticAgent locally via Ollama (requires 16GB+ RAM)")
+		fmt.Println("  -ollama         Alias for -local (env: VAPP_OLLAMA, default: false)")
+		fmt.Println("  -serverUrl      Central server URL (env: VAPP_SERVER_URL, default: http://127.0.0.1:8000)")
+		fmt.Println("  -tlsCaFile      CA PEM file for self-signed HTTPS central server (env: VAPP_TLS_CA_FILE)")
+		fmt.Println("  -tlsCertFile    Client certificate PEM for mTLS central server (env: VAPP_TLS_CLIENT_CERT_FILE)")
+		fmt.Println("  -tlsKeyFile     Client private key PEM for mTLS central server (env: VAPP_TLS_CLIENT_KEY_FILE)")
+		fmt.Println("  -uiPort         Port for embedded web UI (env: VAPP_UI_PORT, default: 11080)")
+		fmt.Println("  -aiPort         Port for managed local Ollama daemon (env: VAPP_AI_PORT, default: 11180)")
+		fmt.Println("  -modelId        Shared local model (env: VAPP_MODEL_ID / VAPP_LLM_MODEL, default: " + DefaultOllamaModel + ")")
+		fmt.Println("  -dataModelId    DataAgent local model override (env: VAPP_DATA_LLM_MODEL)")
+		fmt.Println("  -olapModelId    AnalyticAgent local model override (env: VAPP_OLAP_LLM_MODEL)")
+		fmt.Println("  -tenantsDir     Custom directory for per-tenant CSS overrides (defaults to auto-discovery)")
 		fmt.Println("  -ollamaMaxPulls Max concurrent Ollama model pulls (env: VAPP_OLLAMA_MAX_PULLS, default: 1)")
 		fmt.Println("  -ollamaNumParallel Max parallel Ollama requests (env: VAPP_OLLAMA_NUM_PARALLEL, default: 1)")
 		fmt.Println("  -ollamaMaxLoadedModels Max loaded Ollama models (env: VAPP_OLLAMA_MAX_LOADED_MODELS, default: 1)")
@@ -63,24 +90,83 @@ func main() {
 	}
 	flag.Parse()
 
+	upstreamTransport, tlsErr := buildUpstreamTransport(*tlsCaFile, *tlsCertFile, *tlsKeyFile)
+	if tlsErr != nil {
+		fmt.Fprintf(os.Stderr, "Fatal: invalid upstream TLS configuration: %v\n", tlsErr)
+		os.Exit(1)
+	}
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
 	if *ollama {
 		*local = true
 	}
 	activeMode := resolveMode(*remote, *local, *serverURL)
 	isRemote := (activeMode == "remote")
 
-	modeName := "LOCAL (Ollama - Gemma4 MoE)"
+	sharedModel := normalizeOllamaModel(*modelId)
+	dataModel := sharedModel
+	if explicitFlags["dataModelId"] && strings.TrimSpace(*dataModelId) != "" {
+		dataModel = normalizeOllamaModel(*dataModelId)
+	} else if !explicitFlags["modelId"] {
+		if envDataModel := strings.TrimSpace(os.Getenv("VAPP_DATA_LLM_MODEL")); envDataModel != "" {
+			dataModel = normalizeOllamaModel(envDataModel)
+		}
+	}
+	olapModel := sharedModel
+	if explicitFlags["olapModelId"] && strings.TrimSpace(*olapModelId) != "" {
+		olapModel = normalizeOllamaModel(*olapModelId)
+	} else if !explicitFlags["modelId"] {
+		if envOlapModel := strings.TrimSpace(os.Getenv("VAPP_OLAP_LLM_MODEL")); envOlapModel != "" {
+			olapModel = normalizeOllamaModel(envOlapModel)
+		}
+	}
+
+	modeName := "LOCAL (Ollama)"
 	var err error
 	var ollamaCmd *exec.Cmd
+	var dataUpstreamURL string
+	var olapUpstreamURL string
 
 	if isRemote {
 		modeName = fmt.Sprintf("REMOTE (Direct integration to %s)", *serverURL)
 	} else {
-		modelIdVal := *modelId
-		if modelIdVal == "" {
-			modelIdVal = DefaultOllamaModel
+		managedURL := "http://127.0.0.1:" + *aiPort
+		sharedInferURL := strings.TrimRight(getEnv("VAPP_LOCAL_INFERENCE_URL", ""), "/")
+		dataUpstreamURL = strings.TrimRight(getEnv("VAPP_DATA_LOCAL_INFERENCE_URL", sharedInferURL), "/")
+		olapUpstreamURL = strings.TrimRight(getEnv("VAPP_OLAP_LOCAL_INFERENCE_URL", sharedInferURL), "/")
+
+		var managedModels []string
+		addManagedModel := func(m string) {
+			for _, existing := range managedModels {
+				if strings.EqualFold(existing, m) {
+					return
+				}
+			}
+			managedModels = append(managedModels, m)
 		}
-		ollamaCmd, _, err = StartManagedOllamaServer(context.Background(), modelIdVal, *aiPort)
+		if dataUpstreamURL == "" {
+			dataUpstreamURL = managedURL
+			addManagedModel(dataModel)
+		}
+		if olapUpstreamURL == "" {
+			olapUpstreamURL = managedURL
+			addManagedModel(olapModel)
+		}
+
+		for _, m := range managedModels {
+			var cmd *exec.Cmd
+			cmd, _, err = StartManagedOllamaServer(context.Background(), m, *aiPort)
+			if err != nil {
+				break
+			}
+			if ollamaCmd == nil && cmd != nil {
+				ollamaCmd = cmd
+			}
+		}
 		if err != nil {
 			if *local {
 				fmt.Fprintf(os.Stderr, "Fatal: failed to initialize local Ollama stack: %v\n", err)
@@ -103,23 +189,30 @@ func main() {
 	fmt.Printf("⚡ ValluvApp Desktop Host (UserApp v%s)\n", Version)
 	fmt.Printf("   Built: %s | Go: %s\n", BuiltAt, GoVersion)
 	fmt.Printf("------------------------------------------------------\n")
+	if loadedEnvPath != "" {
+		fmt.Printf("⚙️  Env File        : %s\n", loadedEnvPath)
+	}
 	fmt.Printf("🤖 AI Engine Mode  : %s\n", modeName)
 	fmt.Printf("🌐 Embedded Web UI : http://127.0.0.1:%s\n", *uiPort)
 	fmt.Printf("🔗 Central Server  : %s\n", *serverURL)
-	if !isRemote && *modelId != "" {
-		fmt.Printf("📦 Local Model     : %s\n", *modelId)
+	if strings.TrimSpace(*tlsCaFile) != "" || strings.TrimSpace(*tlsCertFile) != "" {
+		fmt.Printf("🔒 Upstream TLS    : CA=%q mTLS=%t\n", strings.TrimSpace(*tlsCaFile), strings.TrimSpace(*tlsCertFile) != "")
+	}
+	if !isRemote {
+		fmt.Printf("📦 DataAgent LLM   : %s -> %s\n", dataModel, dataUpstreamURL)
+		fmt.Printf("📊 AnalyticAgent   : %s -> %s\n", olapModel, olapUpstreamURL)
 	}
 	tenantDirInfo := *tenantsDir
 	if tenantDirInfo == "" {
 		tenantDirInfo = os.Getenv("VAPP_TENANT_DIR")
 	}
 	if tenantDirInfo == "" {
-		tenantDirInfo = "auto-discovery (zbuilds/tenant/<mnemonic>/theme.css, ./<mnemonic>/theme.css)"
+		tenantDirInfo = "auto-discovery (tenants/<mnemonic>/theme.css, ./<mnemonic>/theme.css)"
 	}
 	fmt.Printf("🎨 Tenant Themes   : %s\n", tenantDirInfo)
 	fmt.Printf("======================================================\n\n")
 
-	uiServer := createUIServer(serverURL, uiPort, tenantsDir, activeMode, *aiPort, *modelId)
+	uiServer := createUIServer(serverURL, uiPort, tenantsDir, upstreamTransport, activeMode, *aiPort, dataModel, olapModel, dataUpstreamURL, olapUpstreamURL)
 
 	go func() {
 		if err := uiServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -176,8 +269,9 @@ func resolveTenantThemePath(customDir, mnemonic string) string {
 	if cwd, err := os.Getwd(); err == nil {
 		candidates = append(candidates,
 			filepath.Join(cwd, "tenants", mnemonic, "theme.css"),
-			filepath.Join(cwd, "zbuilds", "tenant", mnemonic, "theme.css"),
 			filepath.Join(cwd, "tenant", mnemonic, "theme.css"),
+			filepath.Join(cwd, "..", "runtime", "tenants", mnemonic, "theme.css"),
+			filepath.Join(cwd, "zexec", "runtime", "deployments", mnemonic, "theme.css"),
 			filepath.Join(cwd, mnemonic, "theme.css"), // Direct local tenant repository/folder
 		)
 	}
@@ -188,8 +282,8 @@ func resolveTenantThemePath(customDir, mnemonic string) string {
 		candidates = append(candidates,
 			filepath.Join(execDir, "tenants", mnemonic, "theme.css"),
 			filepath.Join(execDir, "..", "tenants", mnemonic, "theme.css"),
+			filepath.Join(execDir, "..", "runtime", "tenants", mnemonic, "theme.css"),
 			filepath.Join(execDir, "tenant", mnemonic, "theme.css"),
-			filepath.Join(execDir, "..", "zbuilds", "tenant", mnemonic, "theme.css"),
 			filepath.Join(execDir, "..", mnemonic, "theme.css"),
 		)
 	}
@@ -205,7 +299,80 @@ func resolveTenantThemePath(customDir, mnemonic string) string {
 	return ""
 }
 
-func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, activeMode string, aiPort string, modelId string) *http.Server {
+func newStripPrefixReverseProxy(prefix, rawTarget string) http.Handler {
+	targetURL, err := url.Parse(rawTarget)
+	if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "invalid local inference upstream URL", http.StatusBadGateway)
+		})
+	}
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy.FlushInterval = -1
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		req.URL.Path = strings.TrimPrefix(req.URL.Path, prefix)
+		if !strings.HasPrefix(req.URL.Path, "/") {
+			req.URL.Path = "/" + req.URL.Path
+		}
+		if req.URL.RawPath != "" {
+			req.URL.RawPath = strings.TrimPrefix(req.URL.RawPath, prefix)
+			if !strings.HasPrefix(req.URL.RawPath, "/") {
+				req.URL.RawPath = "/" + req.URL.RawPath
+			}
+		}
+		origDirector(req)
+		req.Host = targetURL.Host
+	}
+	return proxy
+}
+
+func buildUpstreamTransport(caFile, clientCertFile, clientKeyFile string) (http.RoundTripper, error) {
+	caFile = strings.TrimSpace(caFile)
+	clientCertFile = strings.TrimSpace(clientCertFile)
+	clientKeyFile = strings.TrimSpace(clientKeyFile)
+
+	if caFile == "" && clientCertFile == "" && clientKeyFile == "" {
+		return nil, nil
+	}
+	if (clientCertFile != "") != (clientKeyFile != "") {
+		return nil, fmt.Errorf("both -tlsCertFile (VAPP_TLS_CLIENT_CERT_FILE) and -tlsKeyFile (VAPP_TLS_CLIENT_KEY_FILE) must be set together")
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.SecP384r1MLKEM1024,
+			tls.X25519MLKEM768,
+			tls.SecP256r1MLKEM768,
+			tls.X25519,
+			tls.CurveP384,
+		},
+	}
+	if caFile != "" {
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA file %q: %w", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("no valid CA certificates found in %q", caFile)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if clientCertFile != "" && clientKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(clientCertFile, clientKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load client keypair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	return tr, nil
+}
+
+func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, upstreamTransport http.RoundTripper, activeMode string, aiPort string, dataModel string, olapModel string, dataUpstreamURL string, olapUpstreamURL string) *http.Server {
 	subFS, err := fs.Sub(distFS, "dist/theapp")
 	if err != nil {
 		subFS, err = fs.Sub(distFS, "dist")
@@ -216,23 +383,41 @@ func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, activ
 
 	uiMux := http.NewServeMux()
 
-	// Report desktop host AI mode (-remote vs -local) to the embedded UI
+	// Report desktop host AI mode (-remote vs -local) and same-origin AI endpoints to embedded UI
 	uiMux.HandleFunc("/local-ai/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		dataURL := ""
+		olapURL := ""
+		if activeMode == "local" {
+			dataURL = "/local-ai/data"
+			olapURL = "/local-ai/olap"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"online":  true,
-			"mode":    activeMode,
-			"ai_port": aiPort,
-			"model":   modelId,
-			"url":     "http://127.0.0.1:" + aiPort,
+			"online":     true,
+			"mode":       activeMode,
+			"ai_port":    aiPort,
+			"model":      dataModel,
+			"url":        dataURL,
+			"data_model": dataModel,
+			"data_url":   dataURL,
+			"olap_model": olapModel,
+			"olap_url":   olapURL,
 		})
 	})
+
+	if activeMode == "local" {
+		uiMux.Handle("/local-ai/data/", newStripPrefixReverseProxy("/local-ai/data", dataUpstreamURL))
+		uiMux.Handle("/local-ai/olap/", newStripPrefixReverseProxy("/local-ai/olap", olapUpstreamURL))
+	}
 
 	// Reverse-proxy /api/ directly to the central server so frontend fetch('/api/...') works seamlessly
 	if targetURL, err := url.Parse(*serverURL); err == nil {
 		proxy := httputil.NewSingleHostReverseProxy(targetURL)
 		proxy.FlushInterval = -1
+		if upstreamTransport != nil {
+			proxy.Transport = upstreamTransport
+		}
 		uiMux.Handle("/api/", proxy)
 	}
 
@@ -330,7 +515,7 @@ func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, activ
 
 		parts := strings.Split(cleanPath, "/")
 
-		// Case 2: Direct tenant access (e.g. /ayush or /ayush/) -> redirect to /ayush/theapp/
+		// Case 2: Direct tenant access (e.g. /demo or /demo/) -> redirect to /demo/theapp/
 		if len(parts) == 1 {
 			http.Redirect(w, r, fmt.Sprintf("/%s/theapp/", parts[0]), http.StatusFound)
 			return
@@ -340,7 +525,7 @@ func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, activ
 		if len(parts) >= 2 && parts[1] == "theapp" {
 			subPath := strings.Join(parts[2:], "/")
 
-			// If empty subpath (/ayush/theapp/ or /ayush/theapp) -> serve index.html
+			// If empty subpath (/demo/theapp/ or /demo/theapp) -> serve index.html
 			if subPath == "" {
 				serveIndex(w, r)
 				return
@@ -391,7 +576,7 @@ func createUIServer(serverURL *string, uiPort *string, tenantsDir *string, activ
 		}
 
 		// If no mnemonic in URL path: no dice!
-		http.Error(w, "Access Denied: Missing tenant mnemonic in URL path. Please access via /<mnemonic>/theapp/ (e.g. /ayush/theapp/)", http.StatusBadRequest)
+		http.Error(w, "Access Denied: Missing tenant mnemonic in URL path. Please access via /<mnemonic>/theapp/ (e.g. /demo/theapp/)", http.StatusBadRequest)
 	})
 
 	uiServer := &http.Server{

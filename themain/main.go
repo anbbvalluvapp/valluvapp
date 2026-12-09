@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"valluvapp/logging"
 	"valluvapp/persistence"
 	"valluvapp/runner"
+	"valluvapp/thesvcs"
 
 	_ "valluvapp/dmodels/agentmodel"
 	_ "valluvapp/dmodels/batchmodel"
@@ -140,6 +143,42 @@ func runMain() int {
 	if strings.ToLower(os.Args[1]) == "version" {
 		if err := displayVersionInfo(); err != nil {
 			fmt.Printf("Error displaying version info, err: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if strings.ToLower(os.Args[1]) == "geni18n" {
+		cmd, err := runner.GetCommand("geni18n")
+		if err != nil {
+			fmt.Printf("Error retrieving geni18n command, err: %v\n", err)
+			return 1
+		}
+		sysctx := core.SystemContext{Context: context.Background()}
+		if err := cmd.VerifyArgs(sysctx, os.Args[2:]); err != nil {
+			fmt.Printf("Error [%v] executing \"geni18n\".\n", err)
+			runner.PrintCommandInfo(runner.AsCommandInfo(cmd), true)
+			return 1
+		}
+		if err := cmd.Run(sysctx, core.TenantConfig{}, os.Args[2:]); err != nil {
+			fmt.Printf("Error running geni18n: %v\n", err)
+			if ec, ok := err.(runner.ExitCoder); ok {
+				return ec.ExitCode()
+			}
+			return 1
+		}
+		return 0
+	}
+
+	if strings.ToLower(os.Args[1]) == "healthcheck" {
+		fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+		port := fs.String("port", core.GetEnv("VAPP_SVCS_PORT", "9280"), "Target service port")
+		verbose := fs.Bool("v", false, "Print negotiated TLS/HTTP status")
+		if err := fs.Parse(os.Args[2:]); err != nil {
+			return 1
+		}
+		if err := thesvcs.RunHealthCheck(*port, *verbose); err != nil {
+			fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
 			return 1
 		}
 		return 0

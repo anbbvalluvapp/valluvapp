@@ -2,7 +2,6 @@ package modules
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -13,11 +12,55 @@ import (
 	"valluvapp/dmodelcore"
 	"valluvapp/dmodels/coremodel"
 	"valluvapp/persistence"
+	"valluvapp/shared"
 )
 
 func asModuleName(name string) string {
 	return core.PrefixString(NAMESPACE, name)
 }
+
+var coreModule DomainModule
+
+type cachedTenantEntry struct {
+	tenant    coremodel.Tenant
+	fetchedAt time.Time
+}
+
+const tenantCacheTTL = 60 * time.Second
+
+func asTenantName(value string) string {
+	return core.PrefixString("vatenant", value)
+}
+
+func asTenantCacheKey(value string) string {
+	return core.PrefixString("vatenantttl", value)
+}
+
+func resolveTenantByMnemonic(ctx context.Context, mnemonicHint string) (coremodel.Tenant, bool) {
+	if tenant, hasTenant := core.GetValue(ctx, coremodel.TenantKey); hasTenant && tenant.GetId() > 0 {
+		return tenant, true
+	}
+	mnemonic := strings.TrimSpace(mnemonicHint)
+	if mnemonic == "" {
+		if cfg, ok := core.GetTenantConfig(ctx); ok && cfg.Mnemonic != "" {
+			mnemonic = cfg.Mnemonic
+		} else if m, ok := core.GetTenantMnemonic(ctx); ok && m != "" {
+			mnemonic = m
+		}
+	}
+	if mnemonic != "" {
+		if t, found, _ := core.GetItemForName[coremodel.Tenant](asTenantName(mnemonic)); found && t != nil && t.GetId() > 0 {
+			return *t, true
+		}
+	}
+	return coremodel.Tenant{}, false
+}
+
+func resolveTenant(ctx context.Context) (coremodel.Tenant, bool) {
+	return resolveTenantByMnemonic(ctx, "")
+}
+
+var srTriageFunc SRTriageFunc
 
 var streamFuncKey = core.TypedContextKey[StreamFunc]{Name: "streamFunc"}
 
@@ -33,22 +76,22 @@ func loadTenant(ctx context.Context, tenantMnemonic string, asOf time.Time) (ten
 	}
 	// Build dialect-agnostic specification map matching normalizePredicate's expected structure ("and"/"or" slices) and PascalCase field names
 	spec := map[string]any{
-		"root": map[string]any{
-			"type": core.GetUnderlyingType(coremodel.TENANT_TYPE).Name(),
-			"where": map[string]any{
-				"and": []any{
-					map[string]any{"op": "eq", "field": core.MNEMONIC_ATTR_NAME, "value": tenantMnemonic},
-					map[string]any{"op": "eq", "field": core.ACTIVE_ATTR_NAME, "value": true},
+		shared.QueryKeyRoot: map[string]any{
+			shared.QueryKeyType: core.GetUnderlyingType(coremodel.TENANT_TYPE).Name(),
+			shared.QueryKeyWhere: map[string]any{
+				shared.QueryKeyAnd: []any{
+					map[string]any{shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: core.MNEMONIC_ATTR_NAME, shared.QueryKeyValue: tenantMnemonic},
+					map[string]any{shared.QueryKeyOp: string(shared.OpEq), shared.QueryKeyField: core.ACTIVE_ATTR_NAME, shared.QueryKeyValue: true},
 					map[string]any{
-						"or": []any{
-							map[string]any{"op": "isnull", "field": core.SINCE_ATTR_NAME},
-							map[string]any{"op": "lte", "field": core.SINCE_ATTR_NAME, "value": now},
+						shared.QueryKeyOr: []any{
+							map[string]any{shared.QueryKeyOp: string(shared.OpIsNull), shared.QueryKeyField: core.SINCE_ATTR_NAME},
+							map[string]any{shared.QueryKeyOp: string(shared.OpLte), shared.QueryKeyField: core.SINCE_ATTR_NAME, shared.QueryKeyValue: now},
 						},
 					},
 					map[string]any{
-						"or": []any{
-							map[string]any{"op": "isnull", "field": core.TILL_ATTR_NAME},
-							map[string]any{"op": "gte", "field": core.TILL_ATTR_NAME, "value": now},
+						shared.QueryKeyOr: []any{
+							map[string]any{shared.QueryKeyOp: string(shared.OpIsNull), shared.QueryKeyField: core.TILL_ATTR_NAME},
+							map[string]any{shared.QueryKeyOp: string(shared.OpGte), shared.QueryKeyField: core.TILL_ATTR_NAME, shared.QueryKeyValue: now},
 						},
 					},
 				},
@@ -57,7 +100,7 @@ func loadTenant(ctx context.Context, tenantMnemonic string, asOf time.Time) (ten
 	}
 
 	// Engine securely and natively translates the criteria map to parameterized SQL
-	querySQL, args, err := dbCtx.Engine.BuildSearchQuery(schema, "root", spec)
+	querySQL, args, err := dbCtx.Engine.BuildSearchQuery(schema, shared.QueryKeyRoot, spec)
 	if err != nil {
 		return tenant, core.AsErr(core.ErrSystem, "failed to build tenant search query", err)
 	}
@@ -93,136 +136,6 @@ func loadTenant(ctx context.Context, tenantMnemonic string, asOf time.Time) (ten
 	return
 }
 
-type latestPasswordRecord struct {
-	Id           uint64
-	PasswordHash string
-	Till         *time.Time
-	UserPK       uint64
-	FirstName    string
-	LastName     string
-	Mnemonic     string
-}
-
-func fetchLatestPasswordRecord(ctx context.Context, mnemonic, userId string) (*latestPasswordRecord, core.Err) {
-	today := core.ToDate(time.Now().UTC())
-
-	spec := map[string]any{
-		"root": map[string]any{
-			"type":       "UserPassword",
-			"projection": []string{"Id", "PasswordHash", "Since", "Till"},
-			"where": map[string]any{
-				"or": []any{
-					map[string]any{"op": "isnull", "field": "Since"},
-					map[string]any{"op": "lte", "field": "Since", "value": today},
-				},
-			},
-			"joins": map[string]any{
-				"User": map[string]any{
-					"type":       "User",
-					"projection": []string{"Id", "FirstName", "LastName"},
-					"where": map[string]any{
-						"and": []any{
-							map[string]any{"op": "eq", "field": "UserId", "value": userId},
-							map[string]any{
-								"or": []any{
-									map[string]any{"op": "isnull", "field": "Since"},
-									map[string]any{"op": "lte", "field": "Since", "value": today},
-								},
-							},
-							map[string]any{
-								"or": []any{
-									map[string]any{"op": "isnull", "field": "Till"},
-									map[string]any{"op": "gte", "field": "Till", "value": today},
-								},
-							},
-						},
-					},
-					"joins": map[string]any{
-						"Tenant": map[string]any{
-							"type":       "Tenant",
-							"projection": []string{"Mnemonic", "Name"},
-							"where": map[string]any{
-								"and": []any{
-									map[string]any{"op": "eq", "field": "Mnemonic", "value": mnemonic},
-									map[string]any{
-										"or": []any{
-											map[string]any{"op": "isnull", "field": "Since"},
-											map[string]any{"op": "lte", "field": "Since", "value": today},
-										},
-									},
-									map[string]any{
-										"or": []any{
-											map[string]any{"op": "isnull", "field": "Till"},
-											map[string]any{"op": "gte", "field": "Till", "value": today},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	reqBody, err := json.Marshal(spec)
-	if err != nil {
-		return nil, core.AsErr(core.ErrSystem, fmt.Errorf("failed to marshal search spec: %w", err))
-	}
-
-	resp := coreModule.Execute(ctx, &Request{
-		Path:   "/library/",
-		Method: http.MethodPost,
-		Body:   reqBody,
-	})
-	if resp.Error != nil {
-		return nil, core.AsErr(core.ErrSystem, resp.Error)
-	}
-
-	respBytes, err := json.Marshal(resp.Payload)
-	if err != nil {
-		return nil, core.AsErr(core.ErrSystem, fmt.Errorf("failed to process response payload: %w", err))
-	}
-
-	var results []map[string]any
-	if err := json.Unmarshal(respBytes, &results); err != nil {
-		var paged struct {
-			Records []map[string]any `json:"records"`
-		}
-		if pErr := json.Unmarshal(respBytes, &paged); pErr == nil && paged.Records != nil {
-			results = paged.Records
-		} else {
-			return nil, core.AsErr(core.ErrSystem, fmt.Errorf("failed to unmarshal results: %w", err))
-		}
-	}
-
-	if len(results) == 0 {
-		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials or user not found"))
-	}
-
-	// Pick the latest UserPassword row (highest primary key Id)
-	var latest *latestPasswordRecord
-	for _, rec := range results {
-		rowId := core.Extract[uint64](rec["Id"])
-		if latest == nil || rowId > latest.Id {
-			latest = &latestPasswordRecord{
-				Id:           rowId,
-				PasswordHash: core.Extract[string](rec["PasswordHash"]),
-				Till:         core.Extract[*time.Time](rec["Till"]),
-				UserPK:       core.Extract[uint64](rec["User_Id"]),
-				FirstName:    core.Extract[string](rec["User_FirstName"]),
-				LastName:     core.Extract[string](rec["User_LastName"]),
-				Mnemonic:     core.Extract[string](rec["Tenant_Mnemonic"]),
-			}
-		}
-	}
-
-	if latest == nil {
-		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials or user not found"))
-	}
-	return latest, nil
-}
-
 func hydrateUserRoleAndPrefs(u *coremodel.User, userId, mnemonic string) (string, map[string]any) {
 	var uRole string
 	var uPrefs map[string]any
@@ -255,7 +168,7 @@ func hydrateUserRoleAndPrefs(u *coremodel.User, userId, mnemonic string) (string
 }
 
 func fetchHydratedUser(ctx context.Context, path string) *coremodel.User {
-	uResp := coreModule.Execute(ctx, &Request{
+	uResp := coreModule.Execute(core.WithAuthChannel(ctx, core.ChannelInternal), &Request{
 		Path:         path,
 		Method:       http.MethodGet,
 		Params:       map[string][]string{"depth": {"1"}},
@@ -270,12 +183,13 @@ func fetchHydratedUser(ctx context.Context, path string) *coremodel.User {
 }
 
 func validateCredentials(ctx context.Context, mnemonic, userId, password string) (*common.User, core.Err) {
-	latest, cerr := fetchLatestPasswordRecord(ctx, mnemonic, userId)
+	latest, cerr := fetchLatestAccountPasswordRecord(ctx, staffPasswordSpec, mnemonic, userId)
 	if cerr != nil {
 		return nil, cerr
 	}
 
-	if latest.Mnemonic != mnemonic || !strings.EqualFold(latest.PasswordHash, common.HashWithSHA256(password)) {
+	ok, needsUpgrade := common.VerifyPassword(latest.PasswordHash, password)
+	if latest.Mnemonic != mnemonic || !ok {
 		return nil, core.AsErr(common.ErrAuthentication, fmt.Errorf("invalid credentials"))
 	}
 
@@ -284,14 +198,18 @@ func validateCredentials(ctx context.Context, mnemonic, userId, password string)
 		return nil, core.AsErr(common.ErrPasswordExpired, "Password has expired. Please change your password.")
 	}
 
+	if needsUpgrade && latest.Id > 0 {
+		upgradeAccountPasswordHashInPlace(ctx, staffPasswordSpec, latest.Id, password)
+	}
+
 	var u *coremodel.User
-	if latest.UserPK > 0 {
-		u = fetchHydratedUser(ctx, fmt.Sprintf("u/%d", latest.UserPK))
+	if latest.OwnerPK > 0 {
+		u = fetchHydratedUser(ctx, fmt.Sprintf("u/%d", latest.OwnerPK))
 	}
 	uRole, uPrefs := hydrateUserRoleAndPrefs(u, userId, latest.Mnemonic)
 
 	return &common.User{
-		Id:           latest.UserPK,
+		Id:           latest.OwnerPK,
 		Mnemonic:     latest.Mnemonic,
 		UserID:       userId,
 		Username:     latest.FirstName + " " + latest.LastName,
@@ -333,66 +251,4 @@ func resolveSSOUser(ctx context.Context, mnemonic, candidateUserID, email string
 		AuthProvider: core.AUTH_MODE_OIDC,
 		Preferences:  uPrefs,
 	}, nil
-}
-
-func changePassword(ctx context.Context, mnemonic, userId, currentPassword, newPassword string) (time.Time, core.Err) {
-	userId = strings.TrimSpace(userId)
-	if userId == "" || currentPassword == "" || newPassword == "" {
-		return time.Time{}, core.AsErr(common.ErrInvalidData, "userId, currentPassword, and newPassword are required")
-	}
-	if len(newPassword) < 8 {
-		return time.Time{}, core.AsErr(common.ErrInvalidData, "New password must be at least 8 characters long")
-	}
-
-	latest, cerr := fetchLatestPasswordRecord(ctx, mnemonic, userId)
-	if cerr != nil {
-		return time.Time{}, cerr
-	}
-	if latest.Mnemonic != mnemonic || !strings.EqualFold(latest.PasswordHash, common.HashWithSHA256(currentPassword)) {
-		return time.Time{}, core.AsErr(common.ErrAuthentication, "Current password is incorrect")
-	}
-
-	tenant, tok := core.GetValue(ctx, coremodel.TenantKey)
-	if !tok || tenant.GetId() == 0 {
-		return time.Time{}, core.AsErr(common.ErrInvalidTenant, mnemonic)
-	}
-
-	ctx = core.WithUserId(ctx, userId)
-	userRef := &coremodel.User{}
-	userRef.Id = latest.UserPK
-
-	// Since/Till defaulting, capping, hash-reuse check, and end-dating of prior
-	// active passwords are enforced centrally by userPasswordLifecycleHook.
-	pwdEntity, cerr := dmodelcore.New(userId, func(p *coremodel.UserPassword) core.Err {
-		p.User = userRef
-		p.Tenant = &tenant
-		p.PasswordHash = common.HashWithSHA256(newPassword)
-		return nil
-	})
-	if cerr != nil {
-		return time.Time{}, cerr
-	}
-
-	body, err := json.Marshal(pwdEntity)
-	if err != nil {
-		return time.Time{}, core.AsErr(core.ErrSystem, err)
-	}
-	resp := coreModule.Execute(ctx, &Request{
-		Path:   "/user_password",
-		Method: http.MethodPost,
-		Body:   body,
-	})
-	if resp == nil || resp.Error != nil {
-		if resp != nil && resp.Error != nil {
-			if ce, ok := resp.Error.(core.Err); ok {
-				return time.Time{}, ce
-			}
-			return time.Time{}, core.AsErr(core.ErrSystem, resp.Error)
-		}
-		return time.Time{}, core.AsErr(core.ErrSystem, "failed to save new password")
-	}
-	if created, ok := resp.Payload.(*coremodel.UserPassword); ok && created != nil && created.Till != nil {
-		return *created.Till, nil
-	}
-	return core.ToDate(time.Now().UTC()).AddDate(0, 0, core.ResolvePasswordValidityDays(ctx)), nil
 }

@@ -3,6 +3,7 @@ package thesvcs
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 	"valluvapp/common"
 	"valluvapp/core"
@@ -29,18 +30,22 @@ func initializeContextMiddleware(c *gin.Context) {
 }
 
 func validateIdentityMiddleware(c *gin.Context) {
-	validateTokenForRealm(c, "auth_token", "/api/"+c.Param(core.MNEMONIC), core.REALM_APP)
+	validateTokenForRealm(c, authCookieName, "/api/"+c.Param(core.MNEMONIC), core.REALM_APP)
 }
 
 func validateAdminIdentityMiddleware(c *gin.Context) {
 	validateTokenForRealm(c, adminCookieName, "/api/"+c.Param(core.MNEMONIC)+"/admin", core.REALM_ADMIN)
 }
 
+func validateSelfIdentityMiddleware(c *gin.Context) {
+	validateTokenForRealm(c, selfCookieName, "/api/"+c.Param(core.MNEMONIC)+"/sc", core.REALM_SELF)
+}
+
 func validateTokenForRealm(c *gin.Context, cookieName, cookiePath, expectedRealm string) {
 	// Extract Locale from "Accept-Language" or "X-Locale".
-	locale := c.GetHeader("X-Locale")
+	locale := c.GetHeader(headerLocale)
 	if locale == "" {
-		locale = c.GetHeader("Accept-Language")
+		locale = c.GetHeader(headerAcceptLanguage)
 		if len(locale) > 2 {
 			locale = locale[:2] // Simplified: take the first two chars (e.g., "en" from "en-US")
 		}
@@ -90,17 +95,58 @@ func validateTokenForRealm(c *gin.Context, cookieName, cookiePath, expectedRealm
 		c.Abort()
 		return
 	}
+	if expectedRealm == core.REALM_SELF && isAdmin {
+		c.JSON(http.StatusForbidden, asErrorH("Tenant administrator cannot sign in to self-care portal"))
+		c.Abort()
+		return
+	}
 
-	if _, ok := core.GetTenantConfig(c.Request.Context()); !ok {
+	cfg, cfgOk := core.GetTenantConfig(c.Request.Context())
+	if !cfgOk {
 		c.JSON(http.StatusInternalServerError, asErrorH(core.AsErr(common.ErrInvalidTenant, fmt.Sprintf("%s config missing", claims.Mnemonic)).Error()))
 		c.Abort()
 		return
 	}
+	if expectedRealm == core.REALM_SELF {
+		if cfg.SelfCare == nil || !cfg.SelfCare.IsEnabled() {
+			c.JSON(http.StatusForbidden, asErrorH("Self-care portal is not enabled for this tenant"))
+			c.Abort()
+			return
+		}
+		if claims.SelfUserId == 0 || claims.RootId == 0 || claims.RootModule == "" || claims.RootEntity == "" {
+			c.JSON(http.StatusUnauthorized, asErrorH("Self-care root binding missing in token"))
+			c.Abort()
+			return
+		}
+		if !strings.EqualFold(claims.RootModule, cfg.SelfCare.RootModule) || !strings.EqualFold(claims.RootEntity, cfg.SelfCare.RootEntity) {
+			c.JSON(http.StatusForbidden, asErrorH("Self-care root binding does not match active tenant configuration"))
+			c.Abort()
+			return
+		}
+	}
 	c.Set(core.MNEMONIC, claims.Mnemonic)
-	c.Set("userId", claims.UserId)
-	c.Set("claims", claims)
+	c.Set(ginKeyUserID, claims.UserId)
+	c.Set(ginKeyClaims, claims)
 
-	c.Request = c.Request.WithContext(core.WithIdentity(c.Request.Context(), claims.Mnemonic, claims.UserId, locale))
+	reqCtx := core.WithIdentity(c.Request.Context(), claims.Mnemonic, claims.UserId, locale)
+	switch expectedRealm {
+	case core.REALM_ADMIN:
+		reqCtx = core.WithAuthChannel(reqCtx, core.ChannelAdmin)
+	case core.REALM_SELF:
+		reqCtx = core.WithAuthChannel(reqCtx, core.ChannelSelfCare)
+		reqCtx = core.WithSelfCareScope(reqCtx, core.SelfCareScope{
+			SelfUserID: claims.SelfUserId,
+			LoginID:    claims.UserId,
+			RootModule: claims.RootModule,
+			RootEntity: claims.RootEntity,
+			RootID:     claims.RootId,
+			RootLabel:  claims.UserName,
+			Config:     *cfg.SelfCare,
+		})
+	default:
+		reqCtx = core.WithAuthChannel(reqCtx, core.ChannelApp)
+	}
+	c.Request = c.Request.WithContext(reqCtx)
 	c.Next()
 }
 

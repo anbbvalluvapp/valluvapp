@@ -33,9 +33,7 @@ func (a *ANSIDialect) BuildCommands(schemaName string, others ...GetCommands) (c
 	return commands
 }
 
-// added to create column definition given def and comment
-// hacky it feels but thats ok for now.  a better elegant solution can
-// defined which can be handled within BuildColumnDefinition too, I guess
+// AsColumnDefinition formats a column DDL definition with an optional inline SQL comment.
 func (a *ANSIDialect) AsColumnDefinition(def, comment string) string {
 	comment = strings.TrimSpace(comment)
 	if comment == "" {
@@ -253,6 +251,14 @@ func (a *ANSIDialect) BuildYearMonthIntExpr(expr string) string {
 
 func (a *ANSIDialect) BuildElapsedSecondsExpr(startExpr, endExpr string) string {
 	return fmt.Sprintf("CAST(EXTRACT(EPOCH FROM (%s - %s)) AS BIGINT)", endExpr, startExpr)
+}
+
+func (a *ANSIDialect) ExtractHourUTC(expr string) string {
+	return fmt.Sprintf("CAST(EXTRACT(HOUR FROM ((%s)::timestamptz AT TIME ZONE 'UTC')) AS SMALLINT)", expr)
+}
+
+func (a *ANSIDialect) ExtractDayOfWeekUTC(expr string) string {
+	return fmt.Sprintf("CAST(EXTRACT(DOW FROM ((%s)::timestamptz AT TIME ZONE 'UTC')) AS SMALLINT)", expr)
 }
 
 func (a *ANSIDialect) BuildDateRangePredicate(col string, startExpr, endExpr string) string {

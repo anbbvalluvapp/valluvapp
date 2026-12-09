@@ -1,0 +1,67 @@
+services:
+  thesvcs:
+    volumes:
+      - ../../runtime/certs:/app/certs:ro
+    environment:
+      VAPP_TLS_CERT_FILE: /app/certs/backend.crt
+      VAPP_TLS_KEY_FILE: /app/certs/backend.key
+      VAPP_TLS_CLIENT_CA_FILE: /app/certs/local-ca.crt
+      VAPP_TLS_PQC_STRICT: "true"
+      VAPP_TLS_HEALTH_CERT_FILE: /app/certs/nginx-client.crt
+      VAPP_TLS_HEALTH_KEY_FILE: /app/certs/nginx-client.key
+    healthcheck:
+      test: ["CMD-SHELL", "VAPP_REQUIRE_SYSCONTEXT=false /app/core/vapps healthcheck -port 9280"]
+
+  theadminsvcs:
+    volumes:
+      - ../../runtime/certs:/app/certs:ro
+    environment:
+      VAPP_TLS_CERT_FILE: /app/certs/backend.crt
+      VAPP_TLS_KEY_FILE: /app/certs/backend.key
+      VAPP_TLS_CLIENT_CA_FILE: /app/certs/local-ca.crt
+      VAPP_TLS_PQC_STRICT: "true"
+      VAPP_TLS_HEALTH_CERT_FILE: /app/certs/nginx-client.crt
+      VAPP_TLS_HEALTH_KEY_FILE: /app/certs/nginx-client.key
+    healthcheck:
+      test: ["CMD-SHELL", "VAPP_REQUIRE_SYSCONTEXT=false /app/core/vapps healthcheck -port 9480"]
+
+  theui-1:
+    ports:
+      - "9443:443"
+    volumes:
+      - ../../runtime/certs:/etc/nginx/certs:ro
+      - ../theui/theapp/nginx/default-tls.conf:/etc/nginx/conf.d/default.conf:ro
+
+  theui-2:
+    ports:
+      - "9444:443"
+    volumes:
+      - ../../runtime/certs:/etc/nginx/certs:ro
+      - ../theui/theapp/nginx/default-tls.conf:/etc/nginx/conf.d/default.conf:ro
+
+  theadmin:
+    ports:
+      - "9343:443"
+    volumes:
+      - ../../runtime/certs:/etc/nginx/certs:ro
+      - ../theui/theadmin/nginx/default-tls.conf:/etc/nginx/conf.d/default.conf:ro
+
+  theselfsvcs:
+    volumes:
+      - ../../runtime/certs:/app/certs:ro
+    environment:
+      VAPP_TLS_CERT_FILE: /app/certs/backend.crt
+      VAPP_TLS_KEY_FILE: /app/certs/backend.key
+      VAPP_TLS_CLIENT_CA_FILE: /app/certs/local-ca.crt
+      VAPP_TLS_PQC_STRICT: "true"
+      VAPP_TLS_HEALTH_CERT_FILE: /app/certs/nginx-client.crt
+      VAPP_TLS_HEALTH_KEY_FILE: /app/certs/nginx-client.key
+    healthcheck:
+      test: ["CMD-SHELL", "VAPP_REQUIRE_SYSCONTEXT=false /app/core/vapps healthcheck -port 9680"]
+
+  theself:
+    ports:
+      - "9543:443"
+    volumes:
+      - ../../runtime/certs:/etc/nginx/certs:ro
+      - ../theui/theself/nginx/default-tls.conf:/etc/nginx/conf.d/default.conf:ro

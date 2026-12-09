@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useI18n } from '../services/i18n.jsx';
-import { partitionEntityRecord, getEntityId, deriveRecordPresentation, formatFieldLabel, ATTACHMENT, SERVICE_REQUEST, getLinkedToSpec, getCachedTableSchema, getFileMimeType } from '../services/entityMetadata.js';
+import { partitionEntityRecord, getEntityId, deriveRecordPresentation, formatFieldLabel, ATTACHMENT, SERVICE_REQUEST, getLinkedToSpec, getCachedTableSchema, getFileMimeType, canEntityAction } from '../services/entityMetadata.js';
 import InlineRelationsView from './InlineRelationsView.jsx';
 import { emitOpenEntityTab } from '../services/workspaceEvents.js';
 import { getCurrentUser } from '../services/apiClient.js';
@@ -12,7 +12,7 @@ export default function DynamicEntityForm({
     mnemonic = '',
     onSaveSuccess
 }) {
-    const { t, formatDate, formatNumber } = useI18n();
+    const { t, formatDate, formatNumber, resolveGridLabel } = useI18n();
 
     // Baseline record reference for tracking changes across relations and scalar fields
     const initialRecordRef = useRef(record);
@@ -969,97 +969,115 @@ export default function DynamicEntityForm({
                 )}
 
                 {/* 2. Editable Business Fields Form */}
-                <form onSubmit={handleSave}>
-                    <div className="entity-fields-grid">
-                        {partition.businessFields.map(field => (
-                            <div
-                                key={field.key}
-                                className="form-group"
-                                style={{
-                                    margin: 0,
-                                    gridColumn: field.type === 'textarea' ? '1 / -1' : 'auto'
-                                }}
-                            >
-                                <label style={{ fontSize: 'var(--font-size-sm, 0.75rem)', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                    <span>
-                                        {field.label}
-                                        {field.nullable === false && <span style={{ color: '#ef4444', marginLeft: '4px' }}>*</span>}
-                                    </span>
-                                    {field.goType && (
-                                        <span style={{ fontSize: 'var(--font-size-xs, 0.6875rem)', color: 'var(--text-muted)', fontFamily: 'Consolas, Monaco, monospace', fontWeight: 400 }}>
-                                            {field.goType}{field.size > 0 ? `(${field.size})` : ''}
+                {(() => {
+                    const targetEntityKey = cleanTypeName || entityName;
+                    const isNewRecord = !currentEntityId || currentEntityId === '0';
+                    const canSaveEntity = canEntityAction(targetEntityKey, isNewRecord ? 'CREATE' : 'UPDATE');
+                    const canCreateSR = canEntityAction(SERVICE_REQUEST, 'CREATE');
+                    const schemaKeyPrefix = (qualifiedTypeName && qualifiedTypeName.includes('.'))
+                        ? qualifiedTypeName.split('.')[0].replace(/model$/i, '') + '.' + qualifiedTypeName.split('.').pop()
+                        : cleanTypeName;
+                    return (
+                        <form onSubmit={handleSave}>
+                            <div className="entity-fields-grid">
+                                {partition.businessFields.map(field => {
+                                    const fieldLabel = resolveGridLabel(schemaKeyPrefix ? `${schemaKeyPrefix}.${field.key}` : field.key, field.key);
+                                    return (
+                                        <div
+                                            key={field.key}
+                                            className="form-group"
+                                            style={{
+                                                margin: 0,
+                                                gridColumn: field.type === 'textarea' ? '1 / -1' : 'auto'
+                                            }}
+                                        >
+                                            <label style={{ fontSize: 'var(--font-size-sm, 0.75rem)', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                                <span>
+                                                    {fieldLabel}
+                                                    {field.nullable === false && <span style={{ color: '#ef4444', marginLeft: '4px' }}>*</span>}
+                                                </span>
+                                                {field.goType && (
+                                                    <span style={{ fontSize: 'var(--font-size-xs, 0.6875rem)', color: 'var(--text-muted)', fontFamily: 'Consolas, Monaco, monospace', fontWeight: 400 }}>
+                                                        {field.goType}{field.size > 0 ? `(${field.size})` : ''}
+                                                    </span>
+                                                )}
+                                            </label>
+                                            {renderInput(field)}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+
+                            {/* Form Action Controls */}
+                            <div className="entity-form-actions">
+                                {canSaveEntity && (
+                                    <button
+                                        type="submit"
+                                        className="btn"
+                                        disabled={saving || !dirty}
+                                        style={{
+                                            maxWidth: '180px',
+                                            opacity: (!dirty || saving) ? 0.6 : 1,
+                                            cursor: (!dirty || saving) ? 'not-allowed' : 'pointer',
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            gap: '6px'
+                                        }}
+                                    >
+                                        <span>💾</span>
+                                        <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+                                    </button>
+                                )}
+                                {canSaveEntity && dirty && (
+                                    <button
+                                        type="button"
+                                        onClick={handleReset}
+                                        className="btn-secondary"
+                                    >
+                                        Discard
+                                    </button>
+                                )}
+
+                                {/* Right-aligned Entity Action: Raise Service Request & User Bulk Transfer */}
+                                <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    {isUserEntity && currentEntityId && canEntityAction(SERVICE_REQUEST, 'UPDATE') && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setTransferForm({ toUserId: '', groupId: '', reason: '' });
+                                                setShowTransferModal(true);
+                                            }}
+                                            className="btn-secondary"
+                                            title="Bulk transfer all open service requests assigned to this user"
+                                        >
+                                            <span>📤</span>
+                                            <span>Transfer Open Requests</span>
+                                        </button>
+                                    )}
+                                    {attachedRequests.length > 0 && (
+                                        <span className="badge-counter">
+                                            <span>🔔</span>
+                                            <span>{attachedRequests.length} Open Request{attachedRequests.length > 1 ? 's' : ''}</span>
                                         </span>
                                     )}
-                                </label>
-                                {renderInput(field)}
+                                    {canCreateSR && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowRaiseModal(true)}
+                                            disabled={!currentEntityId || currentEntityId === '0'}
+                                            className="btn-primary"
+                                            title={(!currentEntityId || currentEntityId === '0') ? 'Save record first to raise requests' : 'Raise service request for this entity'}
+                                        >
+                                            <span>🎫</span>
+                                            <span>Raise Request</span>
+                                        </button>
+                                    )}
+                                </div>
                             </div>
-                        ))}
-                    </div>
-
-                    {/* Form Action Controls */}
-                    <div className="entity-form-actions">
-                        <button
-                            type="submit"
-                            className="btn"
-                            disabled={saving || !dirty}
-                            style={{
-                                maxWidth: '180px',
-                                opacity: (!dirty || saving) ? 0.6 : 1,
-                                cursor: (!dirty || saving) ? 'not-allowed' : 'pointer',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: '6px'
-                            }}
-                        >
-                            <span>💾</span>
-                            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-                        </button>
-                        {dirty && (
-                            <button
-                                type="button"
-                                onClick={handleReset}
-                                className="btn-secondary"
-                            >
-                                Discard
-                            </button>
-                        )}
-
-                        {/* Right-aligned Entity Action: Raise Service Request & User Bulk Transfer */}
-                        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            {isUserEntity && currentEntityId && (
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setTransferForm({ toUserId: '', groupId: '', reason: '' });
-                                        setShowTransferModal(true);
-                                    }}
-                                    className="btn-secondary"
-                                    title="Bulk transfer all open service requests assigned to this user"
-                                >
-                                    <span>📤</span>
-                                    <span>Transfer Open Requests</span>
-                                </button>
-                            )}
-                            {attachedRequests.length > 0 && (
-                                <span className="badge-counter">
-                                    <span>🔔</span>
-                                    <span>{attachedRequests.length} Open Request{attachedRequests.length > 1 ? 's' : ''}</span>
-                                </span>
-                            )}
-                            <button
-                                type="button"
-                                onClick={() => setShowRaiseModal(true)}
-                                disabled={!currentEntityId || currentEntityId === '0'}
-                                className="btn-primary"
-                                title={(!currentEntityId || currentEntityId === '0') ? 'Save record first to raise requests' : 'Raise service request for this entity'}
-                            >
-                                <span>🎫</span>
-                                <span>Raise Request</span>
-                            </button>
-                        </div>
-                    </div>
-                </form>
+                        </form>
+                    );
+                })()}
 
                 {/* 3. Inline Navigable Relations Section */}
                 <InlineRelationsView
@@ -1301,16 +1319,18 @@ export default function DynamicEntityForm({
                                 />
                             </div>
 
-                            <div style={{ marginBottom: '1.25rem' }}>
-                                <label style={{ fontSize: 'var(--font-size-sm, 0.75rem)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
-                                    📎 Optional File Attachment
-                                </label>
-                                <input
-                                    type="file"
-                                    className="form-control"
-                                    onChange={e => setSrForm(p => ({ ...p, file: e.target.files?.[0] || null }))}
-                                />
-                            </div>
+                            {canEntityAction(ATTACHMENT, 'CREATE') && (
+                                <div style={{ marginBottom: '1.25rem' }}>
+                                    <label style={{ fontSize: 'var(--font-size-sm, 0.75rem)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                                        📎 Optional File Attachment
+                                    </label>
+                                    <input
+                                        type="file"
+                                        className="form-control"
+                                        onChange={e => setSrForm(p => ({ ...p, file: e.target.files?.[0] || null }))}
+                                    />
+                                </div>
+                            )}
 
                             <div className="modal-footer">
                                 <button

@@ -67,7 +67,7 @@ clone_repo "shared"
 clone_repo "example"
 
 RUNTIME_DIR="${PARENT_DIR}/runtime"
-mkdir -p "${RUNTIME_DIR}/tenants" "${RUNTIME_DIR}/logs"
+mkdir -p "${RUNTIME_DIR}/tenants" "${RUNTIME_DIR}/logs" "${RUNTIME_DIR}/certs"
 if [ ! -f "${RUNTIME_DIR}/logging.json" ] && [ -f "${SCRIPT_DIR}/zexec/logging.json" ]; then
     cp "${SCRIPT_DIR}/zexec/logging.json" "${RUNTIME_DIR}/logging.json"
 fi

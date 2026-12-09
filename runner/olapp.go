@@ -14,7 +14,7 @@ import (
 )
 
 func (c *TranslateToDBCommand) processOLAPModule(ctx context.Context, moduleName string, destDialect persistence.Dialect, useDelta bool, prevSnap, currSnap *persistence.PhysicalSnapshot) (*persistence.GenerateOLAPDDLResult, []string, core.Err) {
-	if !persistence.IsOLAPEligibleSchema(moduleName) {
+	if !persistence.IsOLAPCandidateSchema(moduleName) {
 		return nil, nil, nil
 	}
 	logger.Info(MODULE_NAME, "genddl.processing.module", ctx, moduleName)
@@ -108,7 +108,7 @@ func (c *TranslateToDBCommand) runOLAP(ctx core.SystemContext, config core.Tenan
 	seenSchemas := make(map[string]bool)
 
 	for _, moduleName := range moduleNames {
-		if !persistence.IsOLAPEligibleSchema(moduleName) {
+		if !persistence.IsOLAPCandidateSchema(moduleName) {
 			continue
 		}
 		result, warnings, cerr := c.processOLAPModule(ctx, moduleName, olapDialect, useDelta, prevSnap, currSnap)

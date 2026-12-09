@@ -18,22 +18,31 @@ import (
 	"valluvapp/shared"
 )
 
-const ErrAuthorization = "ErrAuthorization"
+func invalidateTenantAuthzFromCtx(ctx context.Context) {
+	if mnemonic, ok := core.GetTenantMnemonic(ctx); ok && mnemonic != "" {
+		modules.InvalidateAuthzCache(mnemonic)
+		return
+	}
+	if cfg, ok := core.GetTenantConfig(ctx); ok && cfg.Mnemonic != "" {
+		modules.InvalidateAuthzCache(cfg.Mnemonic)
+		return
+	}
+	if t, ok := core.GetValue(ctx, coremodel.TenantKey); ok && t.Mnemonic != "" {
+		modules.InvalidateAuthzCache(t.Mnemonic)
+	}
+}
 
 func (m *CoreModule) registerLifecycleHooks() {
-	core.RegisterErrors(map[string]core.ErrorDef{
-		ErrAuthorization: {
-			HttpStatus:     http.StatusForbidden,
-			DefaultMessage: "Not authorized to perform this assignment action",
-		},
-	})
 	shared.RegisterDefaultTypedEntityHook[coremodel.Role](&roleLifecycleHook{module: m})
+	shared.RegisterDefaultTypedEntityHook[coremodel.RolePermission](&rolePermissionLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.Address](&addressLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.ScopeGroup](&scopeGroupLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.UserRoleAssignment](&userRoleAssignmentLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.UserGroup](&userGroupLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.User](&userLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.UserPassword](&userPasswordLifecycleHook{module: m})
+	shared.RegisterDefaultTypedEntityHook[coremodel.SelfCareUser](&selfCareUserLifecycleHook{module: m})
+	shared.RegisterDefaultTypedEntityHook[coremodel.SelfCarePassword](&selfCarePasswordLifecycleHook{module: m})
 	shared.RegisterDefaultTypedEntityHook[coremodel.ServiceRequest](&srLifecycleHook{module: m})
 }
 
@@ -48,7 +57,7 @@ func fetchList[T any](m *CoreModule, ctx context.Context, path string, params ma
 			depth = d
 		}
 	}
-	resp := m.Execute(ctx, &modules.Request{
+	resp := m.Execute(core.WithAuthChannel(ctx, core.ChannelInternal), &modules.Request{
 		Path:         path,
 		Method:       http.MethodGet,
 		Params:       reqParams,
@@ -110,6 +119,70 @@ func (h *roleLifecycleHook) validateAndNormalize(r *coremodel.Role) shared.Err {
 		r.Name = r.Code
 	}
 	return nil
+}
+
+func (h *roleLifecycleHook) AfterCreate(ctx context.Context, _ *coremodel.Role, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *roleLifecycleHook) AfterUpdate(ctx context.Context, _ *coremodel.Role, _ *coremodel.Role, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *roleLifecycleHook) AfterDelete(ctx context.Context, _ *coremodel.Role, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+type rolePermissionLifecycleHook struct {
+	shared.BaseTypedEntityHook[coremodel.RolePermission]
+	module *CoreModule
+}
+
+func (h *rolePermissionLifecycleHook) BeforeCreate(ctx context.Context, rp *coremodel.RolePermission) shared.Err {
+	return h.validateAndNormalize(rp)
+}
+
+func (h *rolePermissionLifecycleHook) BeforeUpdate(ctx context.Context, _ *coremodel.RolePermission, current *coremodel.RolePermission) shared.Err {
+	return h.validateAndNormalize(current)
+}
+
+func (h *rolePermissionLifecycleHook) validateAndNormalize(rp *coremodel.RolePermission) shared.Err {
+	if rp == nil {
+		return nil
+	}
+	rp.Module = strings.ToLower(strings.TrimSpace(rp.Module))
+	rp.Entity = strings.TrimSpace(rp.Entity)
+	if err := modules.ValidatePattern(rp.Module); err != nil {
+		return core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("invalid module pattern %q: %v", rp.Module, err))
+	}
+	if err := modules.ValidatePattern(rp.Entity); err != nil {
+		return core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("invalid entity pattern %q: %v", rp.Entity, err))
+	}
+	return nil
+}
+
+func (h *rolePermissionLifecycleHook) AfterCreate(ctx context.Context, _ *coremodel.RolePermission, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *rolePermissionLifecycleHook) AfterUpdate(ctx context.Context, _ *coremodel.RolePermission, _ *coremodel.RolePermission, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *rolePermissionLifecycleHook) AfterDelete(ctx context.Context, _ *coremodel.RolePermission, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
 }
 
 func normalizeCSVUpper(raw string) string {
@@ -243,6 +316,24 @@ func (h *userRoleAssignmentLifecycleHook) validateAndNormalize(ura *coremodel.Us
 	return nil
 }
 
+func (h *userRoleAssignmentLifecycleHook) AfterCreate(ctx context.Context, _ *coremodel.UserRoleAssignment, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *userRoleAssignmentLifecycleHook) AfterUpdate(ctx context.Context, _ *coremodel.UserRoleAssignment, _ *coremodel.UserRoleAssignment, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *userRoleAssignmentLifecycleHook) AfterDelete(ctx context.Context, _ *coremodel.UserRoleAssignment, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
 type userGroupLifecycleHook struct {
 	shared.BaseTypedEntityHook[coremodel.UserGroup]
 	module *CoreModule
@@ -328,7 +419,7 @@ func (h *userLifecycleHook) BeforeUpdate(ctx context.Context, before *coremodel.
 		if len(current.Passwords) > 0 {
 			for _, p := range current.Passwords {
 				if p != nil && p.Id == 0 {
-					return core.AsErr(dmodelcore.ErrInvalidInput, "Passwords must be rotated via /user_password or /creds/change-password")
+					return core.AsErr(dmodelcore.ErrInvalidInput, "Passwords must be rotated via /admin/set-password or /creds/change-password")
 				}
 			}
 		}
@@ -386,10 +477,23 @@ func (h *userLifecycleHook) resolveRoles(ctx context.Context, u *coremodel.User)
 	return nil
 }
 
+func (h *userLifecycleHook) AfterCreate(ctx context.Context, _ *coremodel.User, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
+func (h *userLifecycleHook) AfterUpdate(ctx context.Context, _ *coremodel.User, _ *coremodel.User, err shared.Err) {
+	if err == nil {
+		invalidateTenantAuthzFromCtx(ctx)
+	}
+}
+
 func (h *userLifecycleHook) AfterDelete(ctx context.Context, u *coremodel.User, err shared.Err) {
 	if err != nil || u == nil || u.Id == 0 {
 		return
 	}
+	invalidateTenantAuthzFromCtx(ctx)
 	_ = h.module.deactivateUserGroupMemberships(ctx, u.Id)
 	_, _, _ = h.module.transferUserOpenRequests(ctx, u, nil, 0, fmt.Sprintf("Automatic reassignment following deactivation of user %s", u.UserId))
 }
@@ -399,6 +503,33 @@ type userPasswordLifecycleHook struct {
 	module *CoreModule
 }
 
+func normalizePasswordDates(ctx context.Context, since time.Time, till *time.Time) (time.Time, *time.Time, shared.Err) {
+	today := core.ToDate(time.Now().UTC())
+	if since.IsZero() {
+		since = today
+	} else {
+		since = core.ToDate(since.UTC())
+	}
+
+	validityDays := core.ResolvePasswordValidityDays(ctx)
+	tillAnchor := since
+	if today.After(tillAnchor) {
+		tillAnchor = today
+	}
+	maxTill := tillAnchor.AddDate(0, 0, validityDays)
+	if till == nil || till.IsZero() {
+		return since, &maxTill, nil
+	}
+	tillDate := core.ToDate(till.UTC())
+	if tillDate.Before(since) {
+		return since, till, core.AsErr(dmodelcore.ErrInvalidInput, "Password expiry date (Till) cannot be before Since date")
+	}
+	if tillDate.After(maxTill) {
+		tillDate = maxTill
+	}
+	return since, &tillDate, nil
+}
+
 // normalizePasswordWindow applies tenant password validity rules purely in memory
 // (used both when creating a brand-new User with an inline initial password and
 // during transactional rotation in CoreModule.handleSetUserPassword).
@@ -406,36 +537,87 @@ func normalizePasswordWindow(ctx context.Context, up *coremodel.UserPassword) sh
 	if up == nil {
 		return nil
 	}
-	today := core.ToDate(time.Now().UTC())
-	if up.Since.IsZero() {
-		up.Since = today
-	} else {
-		up.Since = core.ToDate(up.Since.UTC())
+	s, t, err := normalizePasswordDates(ctx, up.Since, up.Till)
+	if err != nil {
+		return err
 	}
-
-	validityDays := core.ResolvePasswordValidityDays(ctx)
-	tillAnchor := up.Since
-	if today.After(tillAnchor) {
-		tillAnchor = today
-	}
-	maxTill := tillAnchor.AddDate(0, 0, validityDays)
-	if up.Till == nil || up.Till.IsZero() {
-		up.Till = &maxTill
-	} else {
-		tillDate := core.ToDate(up.Till.UTC())
-		if tillDate.Before(up.Since) {
-			return core.AsErr(dmodelcore.ErrInvalidInput, "Password expiry date (Till) cannot be before Since date")
-		}
-		if tillDate.After(maxTill) {
-			tillDate = maxTill
-		}
-		up.Till = &tillDate
-	}
+	up.Since = s
+	up.Till = t
 	return nil
 }
 
 func (h *userPasswordLifecycleHook) BeforeCreate(ctx context.Context, up *coremodel.UserPassword) shared.Err {
 	return normalizePasswordWindow(ctx, up)
+}
+
+type selfCareUserLifecycleHook struct {
+	shared.BaseTypedEntityHook[coremodel.SelfCareUser]
+	module *CoreModule
+}
+
+func (h *selfCareUserLifecycleHook) BeforeCreate(ctx context.Context, scu *coremodel.SelfCareUser) shared.Err {
+	if scu == nil {
+		return nil
+	}
+	cfg, hasCfg := core.GetTenantConfig(ctx)
+	if !hasCfg || cfg.SelfCare == nil || !cfg.SelfCare.IsEnabled() {
+		return core.AsErr(ErrAuthorization, "Self-care portal is not enabled for this tenant")
+	}
+	scu.LoginId = strings.TrimSpace(scu.LoginId)
+	scu.FirstName = strings.TrimSpace(scu.FirstName)
+	scu.LastName = strings.TrimSpace(scu.LastName)
+	scu.Email = strings.TrimSpace(scu.Email)
+	scu.RootModule = strings.ToLower(strings.TrimSpace(scu.RootModule))
+	scu.RootEntity = strings.TrimSpace(scu.RootEntity)
+	if scu.LoginId == "" {
+		return core.AsErr(dmodelcore.ErrInvalidInput, "LoginId is required")
+	}
+	if core.IsTenantAdminUser(scu.LoginId, cfg.Mnemonic) || strings.HasPrefix(strings.ToLower(scu.LoginId), "sys") {
+		return core.AsErr(dmodelcore.ErrInvalidInput, "Reserved LoginId cannot be used for self-care accounts")
+	}
+	if !strings.EqualFold(scu.RootModule, cfg.SelfCare.RootModule) || !strings.EqualFold(scu.RootEntity, cfg.SelfCare.RootEntity) {
+		return core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("SelfCareUser root must match configured %s.%s", cfg.SelfCare.RootModule, cfg.SelfCare.RootEntity))
+	}
+	if scu.RootEntityId == 0 {
+		return core.AsErr(dmodelcore.ErrInvalidInput, "RootEntityId is required")
+	}
+	if len(scu.Passwords) == 0 {
+		return core.AsErr(dmodelcore.ErrInvalidInput, "Passwords is mandatory")
+	}
+	return nil
+}
+
+func (h *selfCareUserLifecycleHook) BeforeUpdate(ctx context.Context, _ *coremodel.SelfCareUser, current *coremodel.SelfCareUser) shared.Err {
+	if current != nil && len(current.Passwords) > 0 {
+		for _, p := range current.Passwords {
+			if p != nil && p.Id == 0 {
+				return core.AsErr(dmodelcore.ErrInvalidInput, "Passwords must be rotated via /admin/set-password or /sc/change-password")
+			}
+		}
+	}
+	return nil
+}
+
+type selfCarePasswordLifecycleHook struct {
+	shared.BaseTypedEntityHook[coremodel.SelfCarePassword]
+	module *CoreModule
+}
+
+func normalizeSelfCarePasswordWindow(ctx context.Context, scp *coremodel.SelfCarePassword) shared.Err {
+	if scp == nil {
+		return nil
+	}
+	s, t, err := normalizePasswordDates(ctx, scp.Since, scp.Till)
+	if err != nil {
+		return err
+	}
+	scp.Since = s
+	scp.Till = t
+	return nil
+}
+
+func (h *selfCarePasswordLifecycleHook) BeforeCreate(ctx context.Context, scp *coremodel.SelfCarePassword) shared.Err {
+	return normalizeSelfCarePasswordWindow(ctx, scp)
 }
 
 func parseOptionalDateStr(raw string) (*time.Time, error) {
@@ -454,10 +636,23 @@ func parseOptionalDateStr(raw string) (*time.Time, error) {
 	return nil, fmt.Errorf("invalid date %q", raw)
 }
 
-// handleSetUserPassword atomically checks hash non-reuse, end-dates prior active/open-ended
-// password rows, and inserts the new coremodel.UserPassword row inside a single DB transaction.
-// Both self-service ChangePassword and admin "Set Password" flow through this handler.
-func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Request) *modules.Response {
+func (m *CoreModule) findActiveSelfCareUserById(ctx context.Context, id uint64) (*coremodel.SelfCareUser, error) {
+	if id == 0 {
+		return nil, fmt.Errorf("invalid self-care user id")
+	}
+	return fetchOne[coremodel.SelfCareUser](m, ctx, fmt.Sprintf("scu/%d", id), nil)
+}
+
+// handleSetAccountPassword atomically end-dates prior active/open-ended password rows and inserts the
+// new UserPassword (isSelfCare=false) or SelfCarePassword (isSelfCare=true) row in one DB transaction.
+// Both self-service ChangePassword and admin /set-password flows route through this handler;
+// salted hash non-reuse against recent history is enforced before hashing in modules/passwordp.go.
+func (m *CoreModule) handleSetAccountPassword(ctx context.Context, req *modules.Request, isSelfCare bool) *modules.Response {
+	if isSelfCare {
+		if cfg, hasCfg := core.GetTenantConfig(ctx); !hasCfg || cfg.SelfCare == nil || !cfg.SelfCare.IsEnabled() {
+			return modules.CreateResponse(http.StatusForbidden, core.AsErr(ErrAuthorization, "Self-care portal is not enabled for this tenant"))
+		}
+	}
 	if req == nil || len(req.Body) == 0 {
 		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, "empty password payload"))
 	}
@@ -466,6 +661,9 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 		User struct {
 			Id uint64 `json:"Id"`
 		} `json:"User"`
+		SelfCareUser struct {
+			Id uint64 `json:"Id"`
+		} `json:"SelfCareUser"`
 		PasswordHash string `json:"PasswordHash"`
 		Since        string `json:"Since"`
 		Till         string `json:"Till"`
@@ -473,9 +671,20 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 	if err := json.Unmarshal(req.Body, &payload); err != nil {
 		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("invalid password payload: %v", err)))
 	}
+
+	ownerID := payload.User.Id
+	ownerFieldName := "User.Id"
+	ownerFKAttr := "UserId"
+	pwdEntityName := "UserPassword"
+	if isSelfCare {
+		ownerID = payload.SelfCareUser.Id
+		ownerFieldName = "SelfCareUser.Id"
+		ownerFKAttr = "SelfCareUserId"
+		pwdEntityName = "SelfCarePassword"
+	}
 	hash := strings.TrimSpace(payload.PasswordHash)
-	if payload.User.Id == 0 || hash == "" {
-		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, "User.Id and PasswordHash are required"))
+	if ownerID == 0 || hash == "" {
+		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("%s and PasswordHash are required", ownerFieldName)))
 	}
 
 	sinceDate, err := parseOptionalDateStr(payload.Since)
@@ -487,50 +696,85 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, err.Error()))
 	}
 
-	tenant, tok := core.GetValue(ctx, coremodel.TenantKey)
+	tenant, tok := modules.ResolveTenant(ctx)
 	if !tok || tenant.GetId() == 0 {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, "tenant context missing"))
 	}
 
-	targetUser, uerr := m.findActiveUserById(ctx, payload.User.Id)
-	if uerr != nil || targetUser == nil {
-		return modules.CreateResponse(http.StatusNotFound, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("active user #%d not found", payload.User.Id)))
+	if isSelfCare {
+		targetSCU, uerr := m.findActiveSelfCareUserById(ctx, ownerID)
+		if uerr != nil || targetSCU == nil {
+			return modules.CreateResponse(http.StatusNotFound, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("active self-care user #%d not found", ownerID)))
+		}
+		ownerID = targetSCU.Id
+	} else {
+		targetUser, uerr := m.findActiveUserById(ctx, ownerID)
+		if uerr != nil || targetUser == nil {
+			return modules.CreateResponse(http.StatusNotFound, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("active user #%d not found", ownerID)))
+		}
+		ownerID = targetUser.Id
 	}
 
 	dbctx, cerr := persistence.GetDatabase(ctx)
 	if cerr != nil || dbctx == nil || dbctx.DB == nil {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, "database unavailable"))
 	}
-	table := m.GetEntityDefinition("UserPassword")
+	table := m.GetEntityDefinition(pwdEntityName)
 	if table == nil {
-		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, "UserPassword table definition not found"))
+		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, fmt.Sprintf("%s table definition not found", pwdEntityName)))
 	}
 
-	actor, aok := core.GetUserId(ctx)
-	if !aok || strings.TrimSpace(actor) == "" {
-		actor = core.GetSysUserId()
-	}
-
+	actor := core.ResolveActor(ctx)
 	tenantCopy := tenant
-	userRef := &coremodel.User{}
-	userRef.Id = targetUser.Id
-	newPwd, nerr := dmodelcore.New(actor, func(up *coremodel.UserPassword) core.Err {
-		up.Tenant = &tenantCopy
-		up.User = userRef
-		up.PasswordHash = hash
-		if sinceDate != nil {
-			up.Since = *sinceDate
+
+	var newPwdModel any
+	var normalizedSince time.Time
+	if isSelfCare {
+		scuRef := &coremodel.SelfCareUser{}
+		scuRef.Id = ownerID
+		newSCP, nerr := dmodelcore.New(actor, func(scp *coremodel.SelfCarePassword) core.Err {
+			scp.Tenant = &tenantCopy
+			scp.SelfCareUser = scuRef
+			scp.PasswordHash = hash
+			if sinceDate != nil {
+				scp.Since = *sinceDate
+			}
+			if tillDate != nil {
+				scp.Till = tillDate
+			}
+			return nil
+		})
+		if nerr != nil || newSCP == nil {
+			return modules.CreateResponse(http.StatusBadRequest, nerr)
 		}
-		if tillDate != nil {
-			up.Till = tillDate
+		if werr := normalizeSelfCarePasswordWindow(ctx, newSCP); werr != nil {
+			return modules.CreateResponse(core.ResolveHttpStatus(werr.Code()), werr)
 		}
-		return nil
-	})
-	if nerr != nil || newPwd == nil {
-		return modules.CreateResponse(http.StatusBadRequest, nerr)
-	}
-	if werr := normalizePasswordWindow(ctx, newPwd); werr != nil {
-		return modules.CreateResponse(core.ResolveHttpStatus(werr.Code()), werr)
+		normalizedSince = newSCP.Since
+		newPwdModel = newSCP
+	} else {
+		userRef := &coremodel.User{}
+		userRef.Id = ownerID
+		newUP, nerr := dmodelcore.New(actor, func(up *coremodel.UserPassword) core.Err {
+			up.Tenant = &tenantCopy
+			up.User = userRef
+			up.PasswordHash = hash
+			if sinceDate != nil {
+				up.Since = *sinceDate
+			}
+			if tillDate != nil {
+				up.Till = tillDate
+			}
+			return nil
+		})
+		if nerr != nil || newUP == nil {
+			return modules.CreateResponse(http.StatusBadRequest, nerr)
+		}
+		if werr := normalizePasswordWindow(ctx, newUP); werr != nil {
+			return modules.CreateResponse(core.ResolveHttpStatus(werr.Code()), werr)
+		}
+		normalizedSince = newUP.Since
+		newPwdModel = newUP
 	}
 
 	tx, txErr := dbctx.DB.BeginTx(ctx, nil)
@@ -542,31 +786,14 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 		_, _ = tx.ExecContext(ctx, stmt)
 	}
 
-	hashCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("PasswordHash"))
-	sinceCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Since"))
-	tillCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Till"))
+	sinceCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase(core.SINCE_ATTR_NAME))
+	tillCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase(core.TILL_ATTR_NAME))
 	tenantCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.GetTenantColName())
-	userCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("UserId"))
-	idCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase("Id"))
+	ownerCol := dbctx.Dialect.QuoteIdentifier(dmodelcore.ToSnakeCase(ownerFKAttr))
 
-	// 1. Check against the user's latest password hash inside the transaction
-	latestSQL := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %s AND %s = %s ORDER BY %s DESC LIMIT 1",
-		hashCol,
-		table.FullTableName(),
-		tenantCol, dbctx.Dialect.Placeholder(1),
-		userCol, dbctx.Dialect.Placeholder(2),
-		idCol,
-	)
-	var latestHash string
-	if scanErr := tx.QueryRowContext(ctx, latestSQL, tenant.GetId(), targetUser.Id).Scan(&latestHash); scanErr == nil && strings.EqualFold(strings.TrimSpace(latestHash), hash) {
-		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, "New password cannot be the same as the current password"))
-	}
-
-	// 2. End-date prior active/open-ended password rows in the same transaction.
-	// Clamp with CASE WHEN since > endDate THEN since ELSE endDate END so same-day rotations
-	// never produce an inverted window (till < since); validateCredentials uses ORDER BY id DESC LIMIT 1.
-	endDate := newPwd.Since.AddDate(0, 0, -1)
+	// End-date prior active/open-ended password rows in the same transaction, clamping with CASE WHEN
+	// since > endDate THEN since ELSE endDate END so same-day rotations never invert (till < since).
+	endDate := normalizedSince.AddDate(0, 0, -1)
 	updateSets := []string{
 		fmt.Sprintf("%s = CASE WHEN %s > %s THEN %s ELSE %s END",
 			tillCol, sinceCol, dbctx.Dialect.Placeholder(1), sinceCol, dbctx.Dialect.Placeholder(2)),
@@ -574,16 +801,15 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 	updateWhere := fmt.Sprintf(
 		"%s = %s AND %s = %s AND (%s IS NULL OR %s >= %s)",
 		tenantCol, dbctx.Dialect.Placeholder(3),
-		userCol, dbctx.Dialect.Placeholder(4),
+		ownerCol, dbctx.Dialect.Placeholder(4),
 		tillCol, tillCol, dbctx.Dialect.Placeholder(5),
 	)
 	updateSQL := dbctx.Dialect.BuildUpdate(table.FullTableName(), updateSets, updateWhere)
-	if _, uerr := tx.ExecContext(ctx, updateSQL, endDate, endDate, tenant.GetId(), targetUser.Id, newPwd.Since); uerr != nil {
+	if _, uerr := tx.ExecContext(ctx, updateSQL, endDate, endDate, tenant.GetId(), ownerID, normalizedSince); uerr != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, fmt.Sprintf("failed to end-date prior passwords: %v", uerr)))
 	}
 
-	// 3. Insert the new UserPassword row in the same transaction
-	insSQL, insArgs, berr := dbctx.Engine.BuildInsertQuery(ctx, m.GetSchema(), newPwd)
+	insSQL, insArgs, berr := dbctx.Engine.BuildInsertQuery(ctx, m.GetSchema(), newPwdModel)
 	if berr != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, berr))
 	}
@@ -591,7 +817,7 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 		TableName: table.FullTableName(),
 		Query:     insSQL,
 		Args:      insArgs,
-		Model:     newPwd,
+		Model:     newPwdModel,
 	}
 	if eerr := dbctx.Dialect.ExecuteOperation(ctx, tx, op, m.GetSchema()); eerr != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, eerr))
@@ -600,7 +826,7 @@ func (m *CoreModule) handleSetUserPassword(ctx context.Context, req *modules.Req
 	if err := tx.Commit(); err != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, err))
 	}
-	return modules.CreateResponse(http.StatusCreated, newPwd)
+	return modules.CreateResponse(http.StatusCreated, newPwdModel)
 }
 
 type srLifecycleHook struct {
@@ -1117,7 +1343,7 @@ func (m *CoreModule) deactivateUserGroupMemberships(ctx context.Context, userId 
 	return err
 }
 
-type SRTransferRequest struct {
+type srTransferRequest struct {
 	FromUserId  string `json:"from_user_id"`
 	ToUserId    string `json:"to_user_id"`
 	UserGroupId uint64 `json:"user_group_id"`
@@ -1125,7 +1351,7 @@ type SRTransferRequest struct {
 }
 
 func (m *CoreModule) handleSRTransfer(ctx context.Context, req *modules.Request) *modules.Response {
-	var payload SRTransferRequest
+	var payload srTransferRequest
 	if err := json.Unmarshal(req.Body, &payload); err != nil {
 		return modules.CreateResponse(http.StatusBadRequest, core.AsErr(dmodelcore.ErrInvalidInput, fmt.Sprintf("invalid transfer payload: %v", err)))
 	}

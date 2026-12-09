@@ -1,5 +1,5 @@
 {
-  "name": "AnBB Valluvap TheUI",
+  "name": "AnBB Valluvapp TheUI",
   "private": true,
   "version": "1.0.0",
   "license": "Apache-2.0",
@@ -7,8 +7,10 @@
   "scripts": {
     "dev": "vite --config theapp/vite.config.js",
     "dev:admin": "vite --config theadmin/vite.config.js",
+    "dev:self": "vite --config theself/vite.config.js",
     "build": "vite build --config theapp/vite.config.js",
     "build:admin": "vite build --config theadmin/vite.config.js",
+    "build:self": "vite build --config theself/vite.config.js",
     "preview": "vite preview --config theapp/vite.config.js"
   },
   "dependencies": {

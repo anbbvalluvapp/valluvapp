@@ -25,8 +25,8 @@ import (
 
 // OUTPUT controls how domain E2E tests persist generated data:
 //   - "db"   (default): persist via HTTP APIs into PostgreSQL and run full API/DB assertions
-//   - "csv"           : write batch-ready CSV files into tenants/deployments/<tenant>/batch/incoming
-//   - "json"          : write batch-ready JSON files into tenants/deployments/<tenant>/batch/incoming
+//   - "csv"           : write batch-ready CSV files into ../runtime/tenants/<tenant>/batch/incoming
+//   - "json"          : write batch-ready JSON files into ../runtime/tenants/<tenant>/batch/incoming
 //
 // Set either by changing this variable or via the OUTPUT environment variable (e.g. OUTPUT=csv).
 var OUTPUT = "db"
@@ -139,7 +139,7 @@ func resolveExportMnemonic(moduleName string, rt reflect.Type) (string, error) {
 	return "", fmt.Errorf("no batch mnemonic mapping for %s.%s", moduleName, rt.Name())
 }
 
-// resolveBatchIncomingDir locates or creates tenants/deployments/<tenant>/batch/incoming
+// resolveBatchIncomingDir locates or creates ../runtime/tenants/<tenant>/batch/incoming
 // (plus processing/finished/failed sibling folders) and returns its absolute path.
 func resolveBatchIncomingDir(t *testing.T, tenantMnemonic string) string {
 	t.Helper()
@@ -186,7 +186,7 @@ type exportedCSVRow struct {
 }
 
 // batchExporter collects domain/governance aggregates in dependency order and writes
-// batch-processor-compatible CSV or JSON files under tenants/deployments/<tenant>/batch/incoming.
+// batch-processor-compatible CSV or JSON files under ../runtime/tenants/<tenant>/batch/incoming.
 type batchExporter struct {
 	t           *testing.T
 	tenant      string

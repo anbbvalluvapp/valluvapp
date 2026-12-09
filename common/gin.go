@@ -3,10 +3,11 @@ package common
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
-	"strconv"
+	"strings"
 	"time"
 	"valluvapp/logging"
 
@@ -30,25 +31,6 @@ var VALID_MODES = map[string]bool{
 	gin.TestMode:    true, // "test"
 }
 
-// Helper: Get env string with default value
-func getEnv(key, defaultValue string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return defaultValue
-}
-
-// Helper: Get env bool with default value
-func getEnvAsBool(key string, defaultValue bool) bool {
-	if val := os.Getenv(key); val != "" {
-		b, err := strconv.ParseBool(val)
-		if err == nil {
-			return b
-		}
-	}
-	return defaultValue
-}
-
 func LoggingMiddleware(namespace string, logger *logging.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
@@ -69,11 +51,52 @@ func LoggingMiddleware(namespace string, logger *logging.Logger) gin.HandlerFunc
 	}
 }
 
+// ResolveTrustedProxies returns the configured Gin trusted proxy CIDRs/IPs from
+// VAPP_TRUSTED_PROXIES, defaulting to loopback and private RFC1918 networks.
+func ResolveTrustedProxies() []string {
+	loadTrustedProxies()
+	if cachedTrustedProxies == nil {
+		return nil
+	}
+	return append([]string(nil), cachedTrustedProxies...)
+}
+
+// IsTrustedProxyAddr reports whether remoteAddr (host:port or IP) belongs to ResolveTrustedProxies.
+func IsTrustedProxyAddr(remoteAddr string) bool {
+	loadTrustedProxies()
+	host := strings.TrimSpace(remoteAddr)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, parsed := range cachedTrustedIPs {
+		if parsed.Equal(ip) {
+			return true
+		}
+	}
+	for _, cidr := range cachedTrustedCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func CreateGin(releaseMode string, namespace string, recover bool, logger *logging.Logger) *gin.Engine {
 	gin.SetMode(releaseMode)
 	gin.DefaultWriter = io.Discard
 	gin.DefaultErrorWriter = io.Discard
 	r := gin.New() //gin.Default()
+	if err := r.SetTrustedProxies(ResolveTrustedProxies()); err != nil {
+		panic(fmt.Sprintf("invalid VAPP_TRUSTED_PROXIES configuration: %v", err))
+	}
 
 	if namespace != "" {
 		r.Use(LoggingMiddleware(namespace, logger))

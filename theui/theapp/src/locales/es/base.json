@@ -31,7 +31,7 @@
     "errorAuthFailed": "Error de autenticación. Verifique sus credenciales.",
     "accessDeniedTitle": "Acceso Denegado",
     "missingTenantDescription": "Falta el contexto del inquilino: La aplicación debe ser accedida mediante una ruta de inquilino válida.",
-    "exampleUrl": "Ejemplo: /ayush/theapp/ o /nallunavu/theapp/",
+    "exampleUrl": "Ejemplo: /<tenant>/theapp/",
     "ssoSignIn": "Iniciar sesión con SSO",
     "headerTitle": "valluvapp. inicio de sesión seguro - {tenant}"
   },

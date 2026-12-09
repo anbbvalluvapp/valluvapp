@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { adminCoreRequest, adminModuleRequest, extractRecords, sha256Hex } from '../api.js';
+import { adminCoreRequest, adminModuleRequest, adminSetAccountPassword, extractRecords } from '../api.js';
 import { LOOKUP_CONFIGS } from '../entities.js';
 import { useI18n } from '../services/i18n.jsx';
 import EntitySearchPicker from './EntitySearchPicker.jsx';
@@ -203,14 +203,14 @@ export default function EntityManager({ mnemonic, entity, authMode = 'local' }) 
         }
       });
 
-      const requiresInitPwd = Boolean(entity.allowPasswordSet && editing.isNew && authMode !== 'oidc');
+      const requiresInitPwd = Boolean(entity.allowPasswordSet && editing.isNew && (entity.alwaysRequireInitPassword || authMode !== 'oidc'));
       if (requiresInitPwd) {
         if (initUserPwd.length < 8) {
           setError(t('entity.initPwdMinError'));
           setSaving(false);
           return;
         }
-        payload.Passwords = [{ PasswordHash: await sha256Hex(initUserPwd) }];
+        payload.Passwords = [{ Password: initUserPwd }];
       }
 
       const targetPath = editing.isNew ? entity.path : `${entity.path}/${editing.id}`;
@@ -239,6 +239,8 @@ export default function EntityManager({ mnemonic, entity, authMode = 'local' }) 
     }
   };
 
+  const pwdLabel = pwdTarget ? (pwdTarget[entity.passwordLabelField || 'UserId'] || pwdTarget.UserId || pwdTarget.LoginId || `#${pwdTarget.Id}`) : '';
+
   const handleSetUserPassword = async (e) => {
     e.preventDefault();
     if (!pwdTarget || newUserPwd.length < 8) {
@@ -248,15 +250,12 @@ export default function EntityManager({ mnemonic, entity, authMode = 'local' }) 
     setSaving(true);
     setError('');
     try {
-      const hash = await sha256Hex(newUserPwd);
-      await adminCoreRequest(mnemonic, 'user_password', {
-        method: 'POST',
-        body: {
-          User: { Id: pwdTarget.Id },
-          PasswordHash: hash
-        }
+      await adminSetAccountPassword(mnemonic, {
+        targetType: entity.passwordTargetType || 'user',
+        id: pwdTarget.Id,
+        newPassword: newUserPwd
       });
-      setNotice(t('entity.pwdSetNotice', { userId: pwdTarget.UserId }));
+      setNotice(t('entity.pwdSetNotice', { userId: pwdLabel }));
       setPwdTarget(null);
       setNewUserPwd('');
     } catch (err) {
@@ -485,7 +484,7 @@ export default function EntityManager({ mnemonic, entity, authMode = 'local' }) 
                     )}
                   </div>
                 ))}
-                {entity.allowPasswordSet && editing.isNew && authMode !== 'oidc' && (
+                {entity.allowPasswordSet && editing.isNew && (entity.alwaysRequireInitPassword || authMode !== 'oidc') && (
                   <div className="adm-field">
                     <label>{t('entity.initialPasswordLabel')} *</label>
                     <PasswordInput
@@ -514,7 +513,7 @@ export default function EntityManager({ mnemonic, entity, authMode = 'local' }) 
       {pwdTarget && (
         <div className="adm-modal-overlay" role="dialog" aria-modal="true">
           <div className="adm-modal" style={{ maxWidth: 420 }}>
-            <h3>{t('entity.setPasswordTitle', { userId: pwdTarget.UserId })}</h3>
+            <h3>{t('entity.setPasswordTitle', { userId: pwdLabel })}</h3>
             <p>{t('entity.setPasswordDesc')}</p>
             <form onSubmit={handleSetUserPassword}>
               <div className="adm-field">

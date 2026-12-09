@@ -1,0 +1,159 @@
+{
+  "module": "agent",
+  "tools": [
+    {
+      "name": "agent_conversations_cube",
+      "kind": "cube",
+      "title": "AI Agent Conversations Cube",
+      "category": "AI Adoption",
+      "entity": "Conversation",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "sample_prompt": "Break down Jeeboombaa AI conversations by agent kind, user, month, hour of day, or day of week",
+      "description": "Composable single-table AI conversation adoption cube. Slice conversation counts by 1 or 2 dimensions: agent_kind (oltp vs olap), created_by, month, hour_of_day, or day_of_week for [start_date..end_date].",
+      "cube": {
+        "table": "agent_o_.conversation",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "agent_kind",
+        "dimension_order": ["agent_kind", "created_by", "month", "hour_of_day", "day_of_week"],
+        "dimensions": {
+          "agent_kind": {
+            "label": "agent_kind",
+            "select": "COALESCE(NULLIF(agent_kind, ''), 'oltp')",
+            "viz": "pie"
+          },
+          "created_by": {
+            "label": "user_id",
+            "select": "COALESCE(NULLIF(created_by, ''), 'unknown')",
+            "default_limit": 15,
+            "viz": "bar"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          },
+          "hour_of_day": {
+            "label": "hour_of_day",
+            "column": "olap_event_hour",
+            "order_col": "olap_event_hour",
+            "order_dir": "ASC",
+            "viz": "bar"
+          },
+          "day_of_week": {
+            "label": "day_of_week",
+            "select": "CASE olap_day_of_week WHEN 0 THEN 'Sun' WHEN 1 THEN 'Mon' WHEN 2 THEN 'Tue' WHEN 3 THEN 'Wed' WHEN 4 THEN 'Thu' WHEN 5 THEN 'Fri' WHEN 6 THEN 'Sat' ELSE 'Unknown' END",
+            "order_col": "olap_day_of_week",
+            "order_dir": "ASC",
+            "viz": "bar"
+          }
+        },
+        "measure_order": ["conversation_count"],
+        "measures": {
+          "conversation_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true,
+            "primary": true
+          }
+        }
+      }
+    },
+    {
+      "name": "agent_user_velocity_trends",
+      "kind": "sql",
+      "title": "Agent Conversation Velocity & Active Users",
+      "category": "AI Adoption",
+      "entity": "Conversation",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "ui_representation": "line",
+      "ui_config": { "x": "month", "y": "conversation_count" },
+      "sample_prompt": "Show monthly AI agent conversation velocity and active unique users",
+      "description": "Monthly conversation velocity, unique active users, and DataAgent (oltp) vs AnalyticAgent (olap) split for [start_date..end_date].",
+      "sql_by_dialect": {
+        "postgres": "SELECT TO_CHAR(olap_event_date, 'YYYY-MM') AS month, COUNT(*) AS conversation_count, COUNT(DISTINCT created_by) AS active_users, SUM(CASE WHEN LOWER(COALESCE(agent_kind, 'oltp')) = 'oltp' THEN 1 ELSE 0 END) AS data_agent_conversations, SUM(CASE WHEN LOWER(COALESCE(agent_kind, '')) = 'olap' THEN 1 ELSE 0 END) AS analytic_agent_conversations FROM agent_o_.conversation WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY TO_CHAR(olap_event_date, 'YYYY-MM'), olap_year_month ORDER BY olap_year_month ASC",
+        "mysql": "SELECT DATE_FORMAT(olap_event_date, '%Y-%m') AS month, COUNT(*) AS conversation_count, COUNT(DISTINCT created_by) AS active_users, SUM(CASE WHEN LOWER(COALESCE(agent_kind, 'oltp')) = 'oltp' THEN 1 ELSE 0 END) AS data_agent_conversations, SUM(CASE WHEN LOWER(COALESCE(agent_kind, '')) = 'olap' THEN 1 ELSE 0 END) AS analytic_agent_conversations FROM agent_o_.conversation WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY DATE_FORMAT(olap_event_date, '%Y-%m'), olap_year_month ORDER BY olap_year_month ASC"
+      }
+    },
+    {
+      "name": "agent_tool_usage_intent",
+      "kind": "cube",
+      "title": "Agent Tool Usage & Intent Cube",
+      "category": "AI Intent",
+      "entity": "ToolExecutionDetail",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "sample_prompt": "What are users asking Jeeboombaa for most? Show top executed tools and modules",
+      "description": "Composable single-table tool-level intent cube (zero prose stored). Slice tool executions, failure counts, and duration (ms) by 1 or 2 dimensions: tool_name, module_name, agent_kind, month, or hour_of_day for [start_date..end_date].",
+      "cube": {
+        "table": "agent_o_.tool_execution_detail",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "tool_name",
+        "dimension_order": ["tool_name", "module_name", "agent_kind", "month", "hour_of_day"],
+        "dimensions": {
+          "tool_name": {
+            "label": "tool_name",
+            "select": "COALESCE(NULLIF(tool_name, ''), 'UNKNOWN')",
+            "default_limit": 15,
+            "viz": "bar"
+          },
+          "module_name": {
+            "label": "module_name",
+            "select": "COALESCE(NULLIF(module_name, ''), 'unknown')",
+            "viz": "pie"
+          },
+          "agent_kind": {
+            "label": "agent_kind",
+            "select": "COALESCE(NULLIF(conversation_agent_kind, ''), 'oltp')",
+            "viz": "pie"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          },
+          "hour_of_day": {
+            "label": "hour_of_day",
+            "column": "olap_event_hour",
+            "order_col": "olap_event_hour",
+            "order_dir": "ASC",
+            "viz": "bar"
+          }
+        },
+        "measure_order": ["execution_count", "failure_count", "total_duration_ms"],
+        "measures": {
+          "execution_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true,
+            "primary": true
+          },
+          "failure_count": {
+            "agg": "SUM",
+            "expr": "CASE WHEN success = FALSE THEN 1 ELSE 0 END",
+            "default_selected": true
+          },
+          "total_duration_ms": {
+            "agg": "SUM",
+            "column": "duration_ms"
+          }
+        }
+      }
+    }
+  ]
+}

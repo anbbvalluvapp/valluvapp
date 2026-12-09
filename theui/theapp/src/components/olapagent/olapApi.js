@@ -379,8 +379,14 @@ export const olapApi = {
 
   sendPrompt: async (tenant, { conversationId, title, prompt, history = [], onProgress }) => {
     const health = await checkLocalAIEngineHealth();
-    if (health?.online && health.mode === 'local' && health.url) {
-      return runLocalOlapPrompt(tenant, { conversationId, title, prompt, history, onProgress }, health);
+    const olapUrl = health?.olapUrl || health?.url;
+    const olapModel = health?.olapModel || health?.model;
+    if (health?.online && health.mode === 'local' && olapUrl && olapModel) {
+      return runLocalOlapPrompt(tenant, { conversationId, title, prompt, history, onProgress }, {
+        ...health,
+        url: olapUrl,
+        model: olapModel,
+      });
     }
 
     const url = `${buildBaseUrl(tenant, true)}/aa`;

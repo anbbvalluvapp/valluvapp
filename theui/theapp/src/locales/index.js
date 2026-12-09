@@ -8,6 +8,11 @@ import esBase from './es/base.json';
 import esES from './es/ES.json';
 import taBase from './ta/base.json';
 import taIN from './ta/IN.json';
+import enGrid from './en/grid.json';
+import deGrid from './de/grid.json';
+import frGrid from './fr/grid.json';
+import esGrid from './es/grid.json';
+import taGrid from './ta/grid.json';
 
 export const SUPPORTED_LOCALES = [
     { id: 'en_US', lang: 'en', region: 'US', label: 'English (US)', flag: '🇺🇸', native: 'English' },
@@ -67,3 +72,18 @@ export function getResolvedCatalog(localeCode = 'en_US') {
 }
 
 export const defaultCatalog = enBase;
+
+const gridCatalogRegistry = {
+    en: enGrid,
+    de: deGrid,
+    fr: frGrid,
+    es: esGrid,
+    ta: taGrid
+};
+
+export function getGridCatalog(localeCode = 'en_US') {
+    const lang = String(localeCode || 'en_US').split('_')[0]?.toLowerCase() || 'en';
+    return gridCatalogRegistry[lang] || enGrid;
+}
+
+export const defaultGridCatalog = enGrid;

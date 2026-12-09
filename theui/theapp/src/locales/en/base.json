@@ -31,7 +31,7 @@
     "errorAuthFailed": "Authentication failed. Please verify credentials.",
     "accessDeniedTitle": "Access Denied",
     "missingTenantDescription": "Missing Tenant Context: The application must be accessed through a valid tenant path in the URL.",
-    "exampleUrl": "Example: /ayush/theapp/ or /nallunavu/theapp/",
+    "exampleUrl": "Example: /<tenant>/theapp/",
     "ssoSignIn": "Sign in with SSO",
     "headerTitle": "valluvapp. secure login - {tenant}"
   },

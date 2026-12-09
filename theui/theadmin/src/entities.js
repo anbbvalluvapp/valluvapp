@@ -52,6 +52,7 @@ export const ADMIN_ENTITIES = [
     path: 'u',
     depth: 1,
     allowPasswordSet: true,
+    passwordTargetType: 'user',
     allowRoleAssignments: true,
     columns: [
       { key: 'Id', labelKey: 'fields.id' },
@@ -168,6 +169,40 @@ export const ADMIN_ENTITIES = [
       { name: 'Description', labelKey: 'fields.description', required: true },
       { name: 'AssignmentStrategy', labelKey: 'fields.strategy', type: 'select', options: ['SELF_ASSIGN', 'RANDOM'], required: true },
       { name: 'ManagerIdRef', labelKey: 'fields.managerOptional', type: 'rel_search', relField: 'Manager', lookup: 'User', excludeAdmin: true },
+      { name: 'Since', labelKey: 'fields.since', type: 'date' },
+      { name: 'Till', labelKey: 'fields.till', type: 'date' }
+    ]
+  },
+  {
+    key: 'selfcareusers',
+    labelKey: 'entities.selfcareusers',
+    path: 'scu',
+    depth: 1,
+    allowPasswordSet: true,
+    alwaysRequireInitPassword: true,
+    passwordTargetType: 'self_care_user',
+    passwordLabelField: 'LoginId',
+    columns: [
+      { key: 'Id', labelKey: 'fields.id' },
+      { key: 'LoginId', labelKey: 'fields.loginId' },
+      { key: 'FirstName', labelKey: 'fields.firstName' },
+      { key: 'LastName', labelKey: 'fields.lastName' },
+      { key: 'Email', labelKey: 'fields.email' },
+      { key: 'RootModule', labelKey: 'fields.rootModule' },
+      { key: 'RootEntity', labelKey: 'fields.rootEntity' },
+      { key: 'RootEntityId', labelKey: 'fields.rootEntityId' },
+      { key: 'VerifiedVia', labelKey: 'fields.verifiedVia' }
+    ],
+    fields: [
+      { name: 'LoginId', labelKey: 'fields.loginId', required: true },
+      { name: 'FirstName', labelKey: 'fields.firstName', required: true },
+      { name: 'LastName', labelKey: 'fields.lastName', required: true },
+      { name: 'Email', labelKey: 'fields.email', required: true },
+      { name: 'Phone', labelKey: 'fields.phone' },
+      { name: 'RootModule', labelKey: 'fields.rootModule', required: true, placeholder: 'hcpayer' },
+      { name: 'RootEntity', labelKey: 'fields.rootEntity', required: true, placeholder: 'Subscriber' },
+      { name: 'RootEntityId', labelKey: 'fields.rootEntityId', type: 'number', required: true },
+      { name: 'VerifiedVia', labelKey: 'fields.verifiedVia', type: 'select', options: ['ADMIN_PROVISIONED', 'SELF_REG_MATCH'] },
       { name: 'Since', labelKey: 'fields.since', type: 'date' },
       { name: 'Till', labelKey: 'fields.till', type: 'date' }
     ]

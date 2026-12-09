@@ -7,14 +7,11 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
-	"time"
 	"valluvapp/core"
 	"valluvapp/dmodelcore"
 	"valluvapp/dmodels/agentmodel"
 	"valluvapp/modules"
 )
-
-const srTriageTimeout = 15 * time.Second
 
 // DataAgent orchestrates OLTP conversational ReAct reasoning, schema discovery, and tool execution.
 type DataAgent struct {
@@ -134,7 +131,10 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 		SearchParams  []string                          `json:"searchParams,omitempty"`
 		VirtualFields []dmodelcore.ReadOnlyVirtualField `json:"virtualFields,omitempty"`
 		IsDeletable   bool                              `json:"isDeletable"`
+		Actions       []string                          `json:"actions,omitempty"`
 	}
+
+	effPerms, enforcePerms := modules.EffectivePermissionsForSchema(ctx)
 
 	result := make(map[string]any)
 	result["_system"] = map[string][]string{
@@ -163,6 +163,14 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 		for _, tbl := range schema.GetTables() {
 			if tbl == nil || tbl.TypeName == "" {
 				continue
+			}
+			authMod, authEntity := modules.ResolveTableAuthzTarget(tbl, modInfo.Name)
+			var allowedActions []string
+			if enforcePerms && effPerms != nil {
+				if !effPerms.Allows(authMod, authEntity, modules.ActionRead) {
+					continue
+				}
+				allowedActions = effPerms.AllowedActions(authMod, authEntity)
 			}
 			var cols []ColDTO
 			for _, c := range tbl.Columns {
@@ -227,6 +235,7 @@ func (a *DataAgent) BuildSchema(ctx context.Context) map[string]any {
 				SearchParams:  tbl.SearchParams,
 				VirtualFields: tbl.VirtualFields,
 				IsDeletable:   isDeletable,
+				Actions:       allowedActions,
 			}
 			result[qualifiedTypeName] = dto
 			result[tbl.TypeName] = dto

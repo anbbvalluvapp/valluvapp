@@ -35,6 +35,9 @@ type Interceptor = shared.Interceptor
 type BaseInterceptor = shared.BaseInterceptor
 
 func Process(ctx context.Context, m modules.DomainModule, req *modules.Request) *modules.Response {
+	if m == nil || req == nil {
+		return modules.CreateResponse(http.StatusInternalServerError, core.AsErr(core.ErrSystem, "invalid module or request"))
+	}
 	var mnemonic string
 	if cfg, ok := core.GetTenantConfig(ctx); ok {
 		mnemonic = cfg.Mnemonic
@@ -68,9 +71,9 @@ func (p *Pipeline) Execute(ctx context.Context, req *modules.Request) (resp *mod
 		cleanPath = strings.Trim(req.Path, "/")
 	}
 	targetName := ""
-	if strings.HasPrefix(cleanPath, "library") {
+	if strings.HasPrefix(cleanPath, shared.PathLibrary) {
 		operation = "LIBRARY"
-		targetName = "library"
+		targetName = shared.PathLibrary
 	}
 	defer func() {
 		if resp == nil || req == nil {
@@ -128,7 +131,10 @@ func (p *Pipeline) Execute(ctx context.Context, req *modules.Request) (resp *mod
 		}
 	}
 	ctx = core.WithIncludeDeleted(ctx, req.IncludeDeleted)
-	if strings.HasPrefix(cleanPath, "library") {
+	if strings.HasPrefix(cleanPath, shared.PathLibrary) {
+		if cerr := p.authorizeLibraryRequest(ctx, req); cerr != nil {
+			return modules.CreateResponse(core.ResolveHttpStatus(cerr.Code()), cerr)
+		}
 		// Route directly to the search handler, bypassing parsePath and traverseParents
 		resp := p.doSearch(ctx, req)
 		var execErr core.Err
@@ -178,7 +184,11 @@ func (p *Pipeline) Execute(ctx context.Context, req *modules.Request) (resp *mod
 			}
 
 			normalizeDateFields(p.Module.GetSchema(), leaf.Table, rawJSON)
-			marshaledPayload, _ := json.Marshal(rawJSON)
+			marshaledPayload, marshalErr := json.Marshal(rawJSON)
+			if marshalErr != nil {
+				cerr = core.AsErr(ErrPayloadDecodeFail, marshalErr)
+				return modules.CreateResponse(core.ResolveHttpStatus(cerr.Code()), cerr)
+			}
 
 			if trimmed[0] == '[' {
 				sliceType := reflect.SliceOf(reflect.PointerTo(leaf.Table.Type))
@@ -236,6 +246,9 @@ func (p *Pipeline) Execute(ctx context.Context, req *modules.Request) (resp *mod
 		// do nothing. control will pass through
 	default:
 		cerr = core.AsErr(ErrMethodNotSupported, fmt.Sprintf("Method %s not allowed", req.Method))
+		return modules.CreateResponse(core.ResolveHttpStatus(cerr.Code()), cerr)
+	}
+	if cerr := p.authorizeSegments(ctx, req, segments, payloadInstance); cerr != nil {
 		return modules.CreateResponse(core.ResolveHttpStatus(cerr.Code()), cerr)
 	}
 	// Parents are resolved ONCE, here, for every method, and handed to executeCRUDChain. This
@@ -338,54 +351,4 @@ func GetModule(entityName string) modules.DomainModule {
 		}
 	}
 	return nil
-}
-
-// normalizeDateFields uses the already-discovered schema table metadata to identify
-// temporal columns (Date/DateTime/Timestamp) and appends "T00:00:00Z" only when incoming
-// values for those fields are DateOnly strings ("YYYY-MM-DD").
-func normalizeDateFields(schema *dmodelcore.Schema, table *dmodelcore.Table, raw any) {
-	if table == nil || raw == nil {
-		return
-	}
-	if rawSlice, ok := raw.([]any); ok {
-		for _, item := range rawSlice {
-			normalizeDateFields(schema, table, item)
-		}
-		return
-	}
-	rawMap, ok := raw.(map[string]any)
-	if !ok {
-		return
-	}
-
-	// 1. Normalize temporal columns on current table
-	for _, col := range table.Columns {
-		if col.Temporality != dmodelcore.Date && col.Temporality != dmodelcore.DateTime && col.Temporality != dmodelcore.Timestamp {
-			continue
-		}
-		for k, v := range rawMap {
-			if strings.EqualFold(k, col.FieldName) {
-				if s, isStr := v.(string); isStr && len(s) == 10 && s[4] == '-' && s[7] == '-' {
-					rawMap[k] = s + "T00:00:00Z"
-				}
-				break
-			}
-		}
-	}
-
-	// 2. Recurse into relations
-	if schema == nil {
-		return
-	}
-	for _, rel := range table.Relations {
-		for k, childRaw := range rawMap {
-			if strings.EqualFold(k, rel.FieldName) {
-				targetTable := schema.GetTableForType(context.Background(), rel.RelatedToType)
-				if targetTable != nil {
-					normalizeDateFields(schema, targetTable, childRaw)
-				}
-				break
-			}
-		}
-	}
 }

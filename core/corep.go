@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"valluvapp/shared"
 )
 
 type registry struct {
@@ -49,6 +51,8 @@ var ENV_VARIABLES = [][]string{
 	{"VAPP_GIN_RECOVER", "true"},
 	{"VAPP_GIN_MODE", "release"},
 	{"VAPP_SVCS_PORT", "9280"},
+	{"VAPP_TRUSTED_PROXIES"},
+	{"VAPP_REQUIRE_SYSCONTEXT", "true"},
 }
 
 func asNamespacePrefix(prefix string) (string, bool) {
@@ -65,51 +69,8 @@ func asNamespacePrefix(prefix string) (string, bool) {
 // with escape sequences while handling comments, and populates the OS environment
 // while avoiding keys specified in the skipLoading list.
 func loadEnvironmentFromFile(startdir string, filename string, skipLoading []string) error {
-	contents, _, cerr := FindAndLoadContents(startdir, filename)
-	if cerr != nil {
-		return cerr
-	}
-	for _, line := range strings.Split(string(contents), "\n") {
-		line := strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
-			continue
-		}
-		if strings.Contains(value, "#") {
-			value, _, _ = strings.Cut(value, "#")
-		}
-		trimmedRaw := strings.TrimSpace(value)
-		var unquoted string
-		var err error
-		switch {
-		case len(trimmedRaw) >= 2 && strings.HasPrefix(trimmedRaw, `"`) && strings.HasSuffix(trimmedRaw, `"`):
-			unquoted, err = strconv.Unquote(trimmedRaw)
-		case len(trimmedRaw) >= 2 && strings.HasPrefix(trimmedRaw, `'`) && strings.HasSuffix(trimmedRaw, `'`):
-			unquoted = trimmedRaw[1 : len(trimmedRaw)-1]
-		default:
-			unquoted, err = strconv.Unquote(`"` + trimmedRaw + `"`)
-		}
-		if err == nil {
-			trimmedVal := strings.TrimSpace(unquoted)
-			if trimmedVal == "" {
-				continue
-			}
-			if slices.Contains(skipLoading, key) {
-				continue
-			}
-			if val, exists := os.LookupEnv(key); exists && strings.TrimSpace(val) != "" {
-				continue
-			}
-			os.Setenv(key, ExpandEnvWithDefaults(trimmedVal))
-		} else {
-			log.Printf("Key %s ignored. error %v", key, err)
-		}
-	}
-	return cerr
+	_, err := shared.LoadEnvFromFile(startdir, filename, skipLoading)
+	return err
 }
 
 func getDBDetails() (string, string, string, string) {
@@ -217,6 +178,148 @@ var (
 	envMandatoryOnce sync.Once
 	envMandatoryKeys map[string]bool
 )
+
+var timeType = reflect.TypeFor[time.Time]()
+
+const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@$%^*_-|"
+
+func extractAs(val any, target reflect.Type) (reflect.Value, bool) {
+	if val == nil || target == nil {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(val)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return reflect.Value{}, false
+		}
+		rv = rv.Elem()
+	}
+	val = rv.Interface()
+
+	if target == timeType {
+		if t, ok := val.(time.Time); ok {
+			if t.IsZero() {
+				return reflect.Value{}, false
+			}
+			return reflect.ValueOf(t), true
+		}
+		if s, ok := val.(string); ok {
+			s = strings.TrimSpace(s)
+			for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.DateOnly, "2006-01-02 15:04:05"} {
+				if parsed, err := time.Parse(layout, s); err == nil {
+					return reflect.ValueOf(parsed), true
+				}
+			}
+		}
+		return reflect.Value{}, false
+	}
+
+	if rv.Type().AssignableTo(target) {
+		return rv, true
+	}
+
+	switch target.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(fmt.Sprint(val)).Convert(target), true
+
+	case reflect.Bool:
+		if s, ok := val.(string); ok {
+			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
+				return reflect.ValueOf(b).Convert(target), true
+			}
+		}
+
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		var u uint64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(v.String()), 10, 64); err == nil {
+				u, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
+				u, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				u, ok = rv.Uint(), true
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				if i := rv.Int(); i >= 0 {
+					u, ok = uint64(i), true
+				}
+			case reflect.Float32, reflect.Float64:
+				if f := rv.Float(); f >= 0 {
+					u, ok = uint64(f), true
+				}
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetUint(u)
+			return out, true
+		}
+
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		var i int64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := v.Int64(); err == nil {
+				i, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				i, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				i, ok = rv.Int(), true
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				i, ok = int64(rv.Uint()), true
+			case reflect.Float32, reflect.Float64:
+				i, ok = int64(rv.Float()), true
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetInt(i)
+			return out, true
+		}
+
+	case reflect.Float32, reflect.Float64:
+		var f float64
+		var ok bool
+		switch v := val.(type) {
+		case json.Number:
+			if parsed, err := v.Float64(); err == nil {
+				f, ok = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				f, ok = parsed, true
+			}
+		default:
+			switch rv.Kind() {
+			case reflect.Float32, reflect.Float64:
+				f, ok = rv.Float(), true
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				f, ok = float64(rv.Int()), true
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				f, ok = float64(rv.Uint()), true
+			}
+		}
+		if ok {
+			out := reflect.New(target).Elem()
+			out.SetFloat(f)
+			return out, true
+		}
+	}
+
+	return reflect.Value{}, false
+}
 
 func checkMandatoryEnv() (missing []string, found []string) {
 	envMandatoryOnce.Do(func() {

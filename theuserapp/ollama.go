@@ -100,11 +100,22 @@ func StartManagedOllamaServer(ctx context.Context, modelIdentifier, aiPort strin
 	if activeUpstreamURL != "" && isOllamaRunning(ctx, activeUpstreamURL) {
 		fmt.Printf("ℹ️  [Ollama] Managed instance already active at %s.\n", activeUpstreamURL)
 		if strings.TrimSpace(modelIdentifier) != "" {
-			if bin := findOllamaBin(); bin != "" {
-				_ = pullOllamaModelIfNeeded(ctx, bin, activeUpstreamURL, aiPort, modelIdentifier)
+			if err := pullOllamaModelIfNeeded(ctx, findOllamaBin(), activeUpstreamURL, aiPort, modelIdentifier); err != nil {
+				return nil, "", fmt.Errorf("failed to provision model in ollama: %w", err)
 			}
 		}
 		return activeOllamaCmd, activeUpstreamURL, nil
+	}
+
+	// Reuse any Ollama daemon already listening on aiPort before downloading a redundant binary
+	upstreamURL := fmt.Sprintf("http://127.0.0.1:%s", aiPort)
+	if isOllamaRunning(ctx, upstreamURL) {
+		fmt.Printf("✅ [Ollama] Daemon is already online and listening at %s (reusing existing instance).\n", upstreamURL)
+		if err := pullOllamaModelIfNeeded(ctx, findOllamaBin(), upstreamURL, aiPort, modelIdentifier); err != nil {
+			return nil, "", fmt.Errorf("failed to provision model in ollama: %w", err)
+		}
+		activeUpstreamURL = upstreamURL
+		return nil, upstreamURL, nil
 	}
 
 	fmt.Printf("⚙️  [Ollama] Initializing local LLM environment in %s...\n", GetLLMHomeDir())

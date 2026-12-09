@@ -36,15 +36,6 @@ type ExitCoder interface {
 	ExitCode() int
 }
 
-type exitCodeError struct {
-	core.Err
-	code int
-}
-
-func (e *exitCodeError) ExitCode() int {
-	return e.code
-}
-
 // WithExitCode attaches an OS exit code to err (creating a generic execution error if err is nil).
 func WithExitCode(code int, err core.Err) core.Err {
 	if err == nil {

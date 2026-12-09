@@ -50,6 +50,7 @@ type DomainModule interface {
 	GetEntitiesMap() map[string]string
 	GetSchema() *dmodelcore.Schema
 	GetEntityDefinition(entityName string) *dmodelcore.Table
+	ResolveEntityTable(token string) *dmodelcore.Table
 	GetPathConfigs() []PathConfig
 	GetLongRunningPaths() []string
 
@@ -108,13 +109,77 @@ func (b *BaseModule) GetEntitiesMap() map[string]string {
 }
 
 func (b *BaseModule) GetEntityDefinition(entityName string) *dmodelcore.Table {
-	// Schema-less modules (e.g., olapagent) register with Schema == nil; skip them during ResolveForName scans.
+	// Guard against modules with nil schemas during ResolveForName scans.
 	s := b.GetSchema()
 	if s == nil {
 		return nil
 	}
 	t, _ := s.GetTableForName(entityName)
 	return t
+}
+
+// ResolveEntityTable resolves a path segment, shorthand alias, plural form, or qualified entity name
+// against EntitiesMap and Schema, returning the matching Table metadata or nil.
+func (b *BaseModule) ResolveEntityTable(token string) *dmodelcore.Table {
+	norm := strings.ToLower(strings.TrimSpace(token))
+	if idx := strings.LastIndex(norm, "."); idx >= 0 {
+		norm = norm[idx+1:]
+	}
+	if norm == "" {
+		return nil
+	}
+	compact := strings.ReplaceAll(norm, "_", "")
+
+	lookupAlias := func(key string) string {
+		if len(b.EntitiesMap) == 0 || key == "" {
+			return ""
+		}
+		if mapped, ok := b.EntitiesMap[key]; ok && mapped != "" {
+			return mapped
+		}
+		for k, mapped := range b.EntitiesMap {
+			if strings.ReplaceAll(strings.ToLower(k), "_", "") == key {
+				return mapped
+			}
+		}
+		return ""
+	}
+
+	if mapped := lookupAlias(norm); mapped != "" {
+		if t := b.GetEntityDefinition(mapped); t != nil {
+			return t
+		}
+	}
+	if compact != norm {
+		if mapped := lookupAlias(compact); mapped != "" {
+			if t := b.GetEntityDefinition(mapped); t != nil {
+				return t
+			}
+		}
+	}
+	if strings.HasSuffix(compact, "s") && len(compact) > 1 {
+		singular := strings.TrimSuffix(compact, "s")
+		if mapped := lookupAlias(singular); mapped != "" {
+			if t := b.GetEntityDefinition(mapped); t != nil {
+				return t
+			}
+		}
+	}
+
+	if t := b.GetEntityDefinition(norm); t != nil {
+		return t
+	}
+	if compact != norm {
+		if t := b.GetEntityDefinition(compact); t != nil {
+			return t
+		}
+	}
+	if strings.HasSuffix(compact, "s") && len(compact) > 1 {
+		if t := b.GetEntityDefinition(strings.TrimSuffix(compact, "s")); t != nil {
+			return t
+		}
+	}
+	return nil
 }
 
 func (b *BaseModule) GetEntity(ctx context.Context, path string) *Response {
@@ -126,8 +191,6 @@ func (b *BaseModule) Execute(ctx context.Context, req Request) *Response {
 	return CreateResponse(http.StatusInternalServerError,
 		core.AsErr(common.ErrMethodNotSupported, fmt.Sprintf("%s.Execute not implemented", b.GetModuleInfo().Name)))
 }
-
-var coreModule DomainModule
 
 func RegisterModule(module DomainModule) {
 	core.RegisterItem(asModuleName(module.GetModuleInfo().Name), module)
@@ -247,21 +310,6 @@ func Extract[T any](data any) ([]*T, int, core.Err) {
 	return nil, 0, nil
 }
 
-type cachedTenantEntry struct {
-	tenant    coremodel.Tenant
-	fetchedAt time.Time
-}
-
-const tenantCacheTTL = 60 * time.Second
-
-func asTenantName(value string) string {
-	return core.PrefixString("vatenant", value)
-}
-
-func asTenantCacheKey(value string) string {
-	return core.PrefixString("vatenantttl", value)
-}
-
 func InitializeContextForTenant(ctx context.Context, mnemonic string, asOf time.Time) (context.Context, core.Err) {
 	mnemonic = strings.ToLower(strings.TrimSpace(mnemonic))
 	if mnemonic == "" || strings.HasPrefix(mnemonic, "sys") {
@@ -308,7 +356,20 @@ func ResolveSSOUser(ctx context.Context, mnemonic, candidateUserID, email string
 }
 
 func ChangePassword(ctx context.Context, mnemonic, userId, currentPassword, newPassword string) (time.Time, core.Err) {
-	return changePassword(ctx, mnemonic, userId, currentPassword, newPassword)
+	return changeAccountPassword(ctx, staffPasswordSpec, mnemonic, userId, currentPassword, newPassword)
+}
+
+func ChangePasswordWithHash(ctx context.Context, mnemonic, userId, currentPassword, newPasswordHash string) (time.Time, core.Err) {
+	return changeAccountPasswordWithHash(ctx, staffPasswordSpec, mnemonic, userId, currentPassword, newPasswordHash)
+}
+
+func FetchLatestPasswordHashByUserPK(ctx context.Context, userPK uint64) (string, core.Err) {
+	return fetchLatestAccountPasswordHashByPK(ctx, staffPasswordSpec, userPK)
+}
+
+// ResolveTenant returns the active tenant entity from ctx or the in-memory tenant cache.
+func ResolveTenant(ctx context.Context) (coremodel.Tenant, bool) {
+	return resolveTenant(ctx)
 }
 
 func GetAgentModule() (DomainModule, core.Err) {
@@ -373,8 +434,6 @@ type SRTriageResult struct {
 }
 
 type SRTriageFunc func(ctx context.Context, input SRTriageInput) (*SRTriageResult, error)
-
-var srTriageFunc SRTriageFunc
 
 func RegisterSRTriageFunc(fn SRTriageFunc) {
 	srTriageFunc = fn

@@ -1,9 +1,10 @@
 {
   "app": {
     "brand": "VALLUVAPP ADMIN",
-    "pageTitle": "valluvapp admin",
-    "pageTitleTenant": "valluvapp admin - {tenant}",
+    "pageTitle": "valluvapp - TheAdmin",
+    "pageTitleTenant": "{tenant}:valluvapp - TheAdmin",
     "appAuthBadge": "Autenticación App: {mode}",
+    "rbacBadge": "RBAC: {mode}",
     "localeLabel": "Idioma",
     "changePasswordTitle": "Cambiar contraseña de administrador",
     "signOut": "Cerrar sesión"
@@ -158,7 +159,9 @@
     "roles": "Roles",
     "scopegroups": "Grupos de ámbito",
     "ura": "Asignaciones de roles",
+    "rolepermissions": "Permisos de rol",
     "usergroups": "Grupos de usuarios",
+    "selfcareusers": "Usuarios de Autoservicio",
     "refdata": "Datos de referencia",
     "categories": "Categorías",
     "batchruns": "Ejecuciones por lotes"
@@ -171,6 +174,12 @@
     "email": "Correo electrónico",
     "sex": "Sexo",
     "primaryPhone": "Teléfono principal",
+    "phone": "Teléfono",
+    "loginId": "ID de inicio",
+    "rootModule": "Módulo raíz",
+    "rootEntity": "Entidad raíz",
+    "rootEntityId": "ID de registro raíz",
+    "verifiedVia": "Verificado por",
     "since": "Desde",
     "till": "Hasta",
     "category": "Categoría",
@@ -224,5 +233,29 @@
     "endedAtUtc": "Finalizado en (UTC)",
     "errorFilePath": "Ruta del archivo de errores",
     "summary": "Resumen"
+  },
+  "rbac": {
+    "title": "Permisos de entidad por rol",
+    "subtitle": "Configure reglas RBAC por entidad y por patrón para cada rol",
+    "roleLabel": "Rol",
+    "patternRulesTitle": "Reglas de patrón y comodín",
+    "patternRulesHint": "Admite *, patrones glob (hc*, Claim*, *Bill*) y listas separadas por comas.",
+    "presetReadAll": "+ *.* Solo lectura",
+    "presetFullAll": "+ *.* Acceso total",
+    "modulePattern": "Patrón de módulo",
+    "entityPattern": "Patrón de entidad",
+    "addPatternBtn": "+ Añadir regla",
+    "clearBtn": "Limpiar",
+    "matrixTitle": "Matriz de módulos y entidades",
+    "filterEntitiesPlaceholder": "Filtrar módulos o entidades...",
+    "entityCol": "Entidad",
+    "allCol": "Todo",
+    "CanRead": "Leer",
+    "CanCreate": "Crear",
+    "CanUpdate": "Actualizar",
+    "CanDelete": "Eliminar",
+    "patternRequiredError": "Se requieren patrones de módulo y entidad.",
+    "actionRequiredError": "Seleccione al menos un permiso.",
+    "savedNotice": "{count} cambio(s) de regla guardado(s)."
   }
 }

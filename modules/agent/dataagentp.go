@@ -16,6 +16,8 @@ import (
 	modbase "valluvapp/modules/base"
 )
 
+const srTriageTimeout = 15 * time.Second
+
 func (m *AgentModule) handleDataChat(ctx context.Context, req *modules.Request) *modules.Response {
 	if req.Method != http.MethodPost {
 		return modules.CreateResponse(http.StatusMethodNotAllowed, nil)
@@ -72,11 +74,11 @@ func (m *AgentModule) handleDataTools(ctx context.Context, req *modules.Request)
 	if err != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, err)
 	}
-	hash := common.HashWithSHA256(string(raw))
+	hash := common.HashWithSHA256(computeUserETagSalt(ctx) + string(raw))
 	resp := modules.CreateResponse(http.StatusOK, payload)
 	resp.Headers = map[string]string{
 		"ETag":          `"` + hash + `"`,
-		"Cache-Control": "public, max-age=300",
+		"Cache-Control": "private, no-cache",
 	}
 	return resp
 }
@@ -167,13 +169,22 @@ func (m *AgentModule) handleDataSchema(ctx context.Context, _ *modules.Request) 
 	if err != nil {
 		return modules.CreateResponse(http.StatusInternalServerError, err)
 	}
-	hash := common.HashWithSHA256(string(raw))
+	hash := common.HashWithSHA256(computeUserETagSalt(ctx) + string(raw))
 	resp := modules.CreateResponse(http.StatusOK, result)
 	resp.Headers = map[string]string{
 		"ETag":          `"` + hash + `"`,
-		"Cache-Control": "public, max-age=600",
+		"Cache-Control": "private, no-cache",
 	}
 	return resp
+}
+
+func computeUserETagSalt(ctx context.Context) string {
+	userID, _ := core.GetUserId(ctx)
+	permHash := ""
+	if ep, active := modules.EffectivePermissionsForSchema(ctx); active && ep != nil {
+		permHash = ep.PermHash
+	}
+	return fmt.Sprintf("u=%s|p=%s|", userID, permHash)
 }
 
 func (a *DataAgent) processQueryFlow(ctx context.Context, conversationID, query string, moduleFilter ...string) (
@@ -193,6 +204,36 @@ func (a *DataAgent) processQueryFlow(ctx context.Context, conversationID, query 
 
 	promptSequence := state.nextPromptSequence()
 	isFirstTurn := len(state.historySnapshot()) == 0
+	if isFirstTurn {
+		if scope, ok := core.GetSelfCareScope(ctx); ok {
+			locale := core.GetLocale(ctx)
+			if strings.TrimSpace(locale) == "" {
+				locale = "en_US"
+			}
+			brand := ""
+			if cfg, cok := core.GetTenantConfig(ctx); cok {
+				brand = strings.TrimSpace(cfg.BrandName)
+				if brand == "" {
+					brand = strings.TrimSpace(cfg.Name)
+				}
+			}
+			srHint := "Support ticket creation from chat is disabled."
+			if scope.Config.IsChatSRCreateAllowed() {
+				srHint = "To open a support request for the customer, call execute_core_create with entity='servicerequest' (Title, Description, Priority) or execute_core_create with entity='servicerequestnote' to reply."
+			}
+			state.addMessage(Message{
+				Role: "system",
+				Content: fmt.Sprintf(
+					"You are a warm, concise Customer Self-Care Assistant for %s assisting %s (%s #%d). Respond in locale %s. "+
+						"You only have access to this customer's own records and support requests (the tools automatically enforce scope). "+
+						"NEVER claim records are 'staged in the workspace'; directly summarize the actual returned records in clear, friendly plain language (no SQL/internal table jargon). "+
+						"Use execute_%s_fetch_by_criteria or execute_%s_search_library to inspect their records, and execute_core_fetch_by_criteria on entity='servicerequest' for support tickets. %s",
+					brand, scope.RootLabel, scope.RootEntity, scope.RootID, locale,
+					strings.ToLower(scope.RootModule), strings.ToLower(scope.RootModule), srHint,
+				),
+			})
+		}
+	}
 	state.addMessage(Message{Role: "user", Content: query})
 
 	llmCfg := a.resolveLLMConfig(ctx)
@@ -547,7 +588,7 @@ func (a *DataAgent) executePlanSteps(ctx context.Context, steps []PlanStep) (str
 		totalCount := countStepRecords(sr.Data)
 		isZeroMatch := totalCount == 0
 
-		observations.WriteString(formatToolObservation(i+1, step, sr.Kind, isZeroMatch, totalCount, res))
+		observations.WriteString(formatToolObservation(ctx, i+1, step, sr.Kind, isZeroMatch, totalCount, res))
 
 		if logger.IsDetailEnabledCtx(ctx, MODULE_NAME) {
 			logger.Detail(MODULE_NAME, "agent.tool.result", ctx, step.ServiceName, step.ToolName, totalCount, len(res))
@@ -692,7 +733,7 @@ func formatStepBullet(st PlanStep) string {
 	return b
 }
 
-func formatToolObservation(stepIndex int, step PlanStep, kind string, isZeroMatch bool, totalCount int, resBytes []byte) string {
+func formatToolObservation(ctx context.Context, stepIndex int, step PlanStep, kind string, isZeroMatch bool, totalCount int, resBytes []byte) string {
 	switch kind {
 	case "schema":
 		return fmt.Sprintf("Step %d (%s.%s) Result: %s\n", stepIndex, step.ServiceName, step.ToolName, string(resBytes))
@@ -741,6 +782,10 @@ func formatToolObservation(stepIndex int, step PlanStep, kind string, isZeroMatc
 		}
 		if totalCount == 1 {
 			return fmt.Sprintf("Step %d (%s.%s) Result: Success (200 OK). 1 record matched%s%s:\n%s\n", stepIndex, step.ServiceName, step.ToolName, entityName, criteriaStr, string(resBytes))
+		}
+		if core.IsSelfCareContext(ctx) {
+			snippet := truncateUTF8Bytes(string(resBytes), 12000)
+			return fmt.Sprintf("Step %d (%s.%s) Result: Success (200 OK). Matched %d record(s)%s%s:\n%s\n", stepIndex, step.ServiceName, step.ToolName, totalCount, entityName, criteriaStr, snippet)
 		}
 		return fmt.Sprintf("Step %d (%s.%s) Result: Success (200 OK). Matched %d record(s)%s%s. All matching records are staged in the workspace.\n", stepIndex, step.ServiceName, step.ToolName, totalCount, entityName, criteriaStr)
 	}

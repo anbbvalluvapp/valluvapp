@@ -74,6 +74,23 @@ export async function adminChangePassword(mnemonic, userId, currentPassword, new
   return resp.json().catch(() => ({ status: 'ok' }));
 }
 
+export async function adminSetAccountPassword(mnemonic, { targetType, id, newPassword, since, till }) {
+  const body = { targetType, id, newPassword };
+  if (since) body.since = since;
+  if (till) body.till = till;
+  const resp = await fetch(`/api/${encodeURIComponent(mnemonic)}/admin/set-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(body)
+  });
+  inspectHeaders(resp);
+  if (!resp.ok) {
+    throw await parseError(resp, `Failed to set password (${resp.status})`);
+  }
+  return resp.json().catch(() => ({ status: 'ok' }));
+}
+
 export async function adminLogout(mnemonic) {
   if (!mnemonic) return;
   try {
@@ -92,6 +109,17 @@ export async function adminGetInfo(mnemonic) {
   });
   inspectHeaders(resp);
   if (!resp.ok) throw await parseError(resp, 'Failed to load tenant info');
+  return resp.json();
+}
+
+export async function adminGetTenantEntities(mnemonic) {
+  const resp = await fetch(`/api/${encodeURIComponent(mnemonic)}/admin/i/entities`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    credentials: 'include'
+  });
+  inspectHeaders(resp);
+  if (!resp.ok) throw await parseError(resp, 'Failed to load module entities');
   return resp.json();
 }
 
@@ -180,12 +208,4 @@ export async function adminSearchActiveEntities(mnemonic, {
     }
   });
   return extractRecords(data);
-}
-
-export async function sha256Hex(text) {
-  const data = new TextEncoder().encode(text);
-  const hashBuf = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(hashBuf))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
 }

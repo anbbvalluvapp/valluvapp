@@ -3,10 +3,8 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"reflect"
 	"time"
-	"valluvapp/core"
 	"valluvapp/dmodelcore"
 )
 
@@ -70,6 +68,8 @@ type Dialect interface {
 	CastTimestamp(expr string) string
 	BuildYearMonthIntExpr(expr string) string
 	BuildElapsedSecondsExpr(startExpr, endExpr string) string
+	ExtractHourUTC(expr string) string
+	ExtractDayOfWeekUTC(expr string) string
 	BuildDateRangePredicate(col string, startExpr, endExpr string) string
 	BuildOverlapRangePredicate(fromCol, toCol string, startExpr, endExpr string) string
 	BuildCoalesceInPredicate(cols []string, placeholder string, caseInsensitive bool) string
@@ -124,53 +124,42 @@ func NewRepositoryEngine(d Dialect) *RepositoryEngine {
 
 var HYDRATION_GRAPH_DEPTH = 3
 
-func seedRootVisited(table *dmodelcore.Table, entities ...any) map[string]bool {
-	visited := make(map[string]bool)
-	pkCol, hasPK := table.GetColumn(core.ID_ATTR_NAME, "")
-	for _, ent := range entities {
-		if ent == nil {
-			continue
-		}
-		var id uint64
-		if entityType, ok := ent.(core.EntityType); ok {
-			id = entityType.GetId()
-		} else if hasPK && len(pkCol.FieldIndex) > 0 {
-			v := reflect.ValueOf(ent)
-			if v.Kind() == reflect.Pointer {
-				v = v.Elem()
-			}
-			if v.IsValid() && v.Kind() == reflect.Struct {
-				id = v.FieldByIndex(pkCol.FieldIndex).Uint()
-			}
-		}
-		if id > 0 {
-			visited[fmt.Sprintf("%s:%d", table.Type.Name(), id)] = true
-		}
-	}
-	return visited
-}
+// TableReadGuard returns true if the caller is authorized to read records from table during hydration.
+type TableReadGuard func(table *dmodelcore.Table) bool
 
 // FetchOne hydrates relation-typed fields on an already-resolved entity to the given depth
 // (capped at 3). It does not fetch the entity itself — callers resolve the root row via
 // fetchByID/fetchByCriteria (which already enforce tenant/active boundaries) and pass it here.
 func (e *RepositoryEngine) FetchOne(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, table *dmodelcore.Table, dest any, graphDepth int) error {
+	return e.FetchOneWithGuard(ctx, db, schema, table, dest, graphDepth, nil)
+}
+
+// FetchOneWithGuard hydrates relation-typed fields on an already-resolved entity, skipping any
+// relation whose target table fails allowRead (when allowRead is non-nil).
+func (e *RepositoryEngine) FetchOneWithGuard(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, table *dmodelcore.Table, dest any, graphDepth int, allowRead TableReadGuard) error {
 	if graphDepth > HYDRATION_GRAPH_DEPTH {
 		graphDepth = HYDRATION_GRAPH_DEPTH
 	}
 	if graphDepth <= 0 || dest == nil {
 		return nil
 	}
-	return hydrateRelations(ctx, db, schema, e, []any{dest}, table, graphDepth, seedRootVisited(table, dest))
+	return hydrateRelations(ctx, db, schema, e, []any{dest}, table, graphDepth, seedRootVisited(table, dest), allowRead)
 }
 
 // HydrateEntities hydrates relation-typed fields across a collection of already-resolved entities
 // to the given depth, batching queries with IN-predicates rather than executing sequential round-trips.
 func (e *RepositoryEngine) HydrateEntities(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, table *dmodelcore.Table, entities []any, graphDepth int) error {
+	return e.HydrateEntitiesWithGuard(ctx, db, schema, table, entities, graphDepth, nil)
+}
+
+// HydrateEntitiesWithGuard hydrates relation-typed fields across a collection of already-resolved
+// entities, skipping any relation whose target table fails allowRead (when allowRead is non-nil).
+func (e *RepositoryEngine) HydrateEntitiesWithGuard(ctx context.Context, db *sql.DB, schema *dmodelcore.Schema, table *dmodelcore.Table, entities []any, graphDepth int, allowRead TableReadGuard) error {
 	if graphDepth > HYDRATION_GRAPH_DEPTH {
 		graphDepth = HYDRATION_GRAPH_DEPTH
 	}
 	if graphDepth <= 0 || len(entities) == 0 {
 		return nil
 	}
-	return hydrateRelations(ctx, db, schema, e, entities, table, graphDepth, seedRootVisited(table, entities...))
+	return hydrateRelations(ctx, db, schema, e, entities, table, graphDepth, seedRootVisited(table, entities...), allowRead)
 }

@@ -22,6 +22,10 @@ type Claims struct {
 	SessionId    string `json:"sid,omitempty"`
 	AuthProvider string `json:"authProvider,omitempty"`
 	Realm        string `json:"realm,omitempty"`
+	SelfUserId   uint64 `json:"scUid,omitempty"`
+	RootModule   string `json:"rootMod,omitempty"`
+	RootEntity   string `json:"rootEnt,omitempty"`
+	RootId       uint64 `json:"rootId,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -63,6 +67,42 @@ func GenerateTokenWithRealm(ctx context.Context, userId, userName string, durati
 		SessionId:    sid,
 		AuthProvider: provider,
 		Realm:        r,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	if v, err := token.SignedString(GetJWTKey(cfg)); err == nil {
+		val = v
+	} else {
+		return val, core.AsErr(ErrAuthentication, err)
+	}
+	return val, nil
+}
+
+// GenerateSelfCareToken mints an HS256 JWT strictly scoped to core.REALM_SELF and a bound domain root entity.
+func GenerateSelfCareToken(ctx context.Context, selfUserID uint64, loginID, displayName string, duration time.Duration, sessionID, rootModule, rootEntity string, rootID uint64) (val string, cerr core.Err) {
+	expirationTime := time.Now().Add(duration)
+	mnemonic, mok := core.GetTenantMnemonic(ctx)
+	cfg, cok := core.GetTenantConfig(ctx)
+	if !mok || !cok {
+		return val, core.AsErr(ErrAuthentication, "mnemonic or config")
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = fmt.Sprintf("sc_%s_%d", strings.TrimSpace(loginID), time.Now().UTC().UnixNano())
+	}
+	claims := &Claims{
+		Mnemonic:     mnemonic,
+		UserId:       strings.TrimSpace(loginID),
+		UserName:     strings.TrimSpace(displayName),
+		SessionId:    sid,
+		AuthProvider: core.AUTH_MODE_LOCAL,
+		Realm:        core.REALM_SELF,
+		SelfUserId:   selfUserID,
+		RootModule:   strings.TrimSpace(rootModule),
+		RootEntity:   strings.TrimSpace(rootEntity),
+		RootId:       rootID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
 		},

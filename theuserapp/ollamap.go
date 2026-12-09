@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -22,6 +23,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"valluvapp/shared"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 var (
@@ -37,7 +41,7 @@ var (
 	flagOllamaNoUpdate        bool
 )
 
-func init() {
+func registerOllamaFlags() {
 	flag.IntVar(&flagOllamaMaxPulls, "ollamaMaxPulls",
 		getEnvInt("VAPP_OLLAMA_MAX_PULLS", DefaultOllamaMaxPulls),
 		"Max concurrent Ollama model pulls/downloads (env: VAPP_OLLAMA_MAX_PULLS, default: 1)")
@@ -296,6 +300,12 @@ func findOllamaBin() string {
 			filepath.Join(ollamaDir, "bin", "ollama.exe"),
 			filepath.Join(ollamaDir, "lib", "ollama", "ollama.exe"),
 		}
+	} else if runtime.GOOS == "darwin" {
+		candidates = []string{
+			filepath.Join(ollamaDir, "bin", "ollama"),
+			filepath.Join(ollamaDir, "ollama"),
+			filepath.Join(ollamaDir, "Ollama.app", "Contents", "Resources", "ollama"),
+		}
 	} else {
 		candidates = []string{
 			filepath.Join(ollamaDir, "bin", "ollama"),
@@ -309,6 +319,65 @@ func findOllamaBin() string {
 		}
 	}
 	return ""
+}
+
+type ollamaDownloadCandidate struct {
+	url string
+	ext string
+}
+
+//go:embed resources/ollama.properties
+var embeddedOllamaProps []byte
+
+func parseOllamaProperties(data []byte, dst map[string]string) {
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		if key != "" && val != "" {
+			dst[key] = val
+		}
+	}
+}
+
+func inferArchiveExt(rawURL string) string {
+	clean := strings.ToLower(strings.SplitN(strings.SplitN(rawURL, "?", 2)[0], "#", 2)[0])
+	switch {
+	case strings.HasSuffix(clean, ".tar.zst"):
+		return ".tar.zst"
+	case strings.HasSuffix(clean, ".zip"):
+		return ".zip"
+	case strings.HasSuffix(clean, ".tar.gz"), strings.HasSuffix(clean, ".tgz"):
+		return ".tgz"
+	default:
+		return ".tgz"
+	}
+}
+
+func resolveOllamaDownloadCandidates(goos, goarch string) []ollamaDownloadCandidate {
+	props := make(map[string]string)
+	parseOllamaProperties(embeddedOllamaProps, props)
+	if extBytes, _, cerr := shared.FindAndLoadContents(".", "ollama.properties"); cerr == nil && len(extBytes) > 0 {
+		parseOllamaProperties(extBytes, props)
+	}
+	raw := props[strings.ToLower(goos+"."+goarch)]
+	if raw == "" {
+		raw = props[strings.ToLower(goos)]
+	}
+	var out []ollamaDownloadCandidate
+	for _, tok := range strings.Split(raw, ",") {
+		if u := strings.TrimSpace(tok); u != "" {
+			out = append(out, ollamaDownloadCandidate{url: u, ext: inferArchiveExt(u)})
+		}
+	}
+	return out
 }
 
 // ensureOllama checks for the isolated non-superuser Ollama binary in LLM_HOME/ollama
@@ -325,44 +394,42 @@ func ensureOllama(ctx context.Context) (string, error) {
 		return bin, nil
 	}
 
-	var downloadURL string
-	var isZip bool
-
-	switch {
-	case runtime.GOOS == "windows" && runtime.GOARCH == "amd64":
-		downloadURL = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
-		isZip = true
-	case runtime.GOOS == "windows" && runtime.GOARCH == "arm64":
-		downloadURL = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-arm64.zip"
-		isZip = true
-	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
-		downloadURL = "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tgz"
-	case runtime.GOOS == "linux" && runtime.GOARCH == "arm64":
-		downloadURL = "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-arm64.tgz"
-	case runtime.GOOS == "darwin":
-		downloadURL = "https://github.com/ollama/ollama/releases/latest/download/ollama-darwin.tgz"
-	default:
+	downloadCandidates := resolveOllamaDownloadCandidates(runtime.GOOS, runtime.GOARCH)
+	if len(downloadCandidates) == 0 {
 		return "", fmt.Errorf("unsupported OS/Architecture combination for standalone Ollama: %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 
-	archiveExt := ".tgz"
-	if isZip {
-		archiveExt = ".zip"
+	var archivePath, archiveExt string
+	var lastErr error
+	for _, cand := range downloadCandidates {
+		tmpPath := filepath.Join(GetLLMHomeDir(), "ollama_bundle"+cand.ext)
+		_ = os.Remove(tmpPath)
+		fmt.Printf("⬇️  [Ollama] Not installed. Downloading standalone package (%s/%s) from %s...\n", runtime.GOOS, runtime.GOARCH, cand.url)
+		if derr := downloadFile(ctx, cand.url, tmpPath); derr != nil {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("failed to download standalone ollama from %s: %w", cand.url, derr)
+			continue
+		}
+		archivePath = tmpPath
+		archiveExt = cand.ext
+		break
 	}
-	archivePath := filepath.Join(GetLLMHomeDir(), "ollama_bundle"+archiveExt)
+	if archivePath == "" {
+		return "", lastErr
+	}
 	defer os.Remove(archivePath)
 
-	fmt.Printf("⬇️  [Ollama] Not installed. Downloading standalone package (%s/%s) from %s...\n", runtime.GOOS, runtime.GOARCH, downloadURL)
-	if err := downloadFile(ctx, downloadURL, archivePath); err != nil {
-		return "", fmt.Errorf("failed to download standalone ollama from %s: %w", downloadURL, err)
-	}
-
-	fmt.Printf("📂 [Ollama] Extracting archive into %s...\n", ollamaDir)
-	if isZip {
+	fmt.Printf("📂 [Ollama] Extracting archive (%s) into %s...\n", archiveExt, ollamaDir)
+	switch archiveExt {
+	case ".zip":
 		if err := unzip(archivePath, ollamaDir); err != nil {
 			return "", fmt.Errorf("failed to extract ollama zip archive: %w", err)
 		}
-	} else {
+	case ".tar.zst":
+		if err := extractTarZst(archivePath, ollamaDir); err != nil {
+			return "", fmt.Errorf("failed to extract ollama tar.zst archive: %w", err)
+		}
+	default:
 		if err := extractTarGz(archivePath, ollamaDir); err != nil {
 			return "", fmt.Errorf("failed to extract ollama tar.gz archive: %w", err)
 		}
@@ -506,13 +573,16 @@ func isOllamaModelPresent(ctx context.Context, baseURL, modelName string) (bool,
 	}
 
 	targetLower := strings.ToLower(modelName)
+	defaultLower := strings.ToLower(DefaultOllamaModel)
 	for _, m := range payload.Models {
 		nameLower := strings.ToLower(m.Name)
 		modLower := strings.ToLower(m.Model)
 		if nameLower == targetLower || modLower == targetLower ||
-			strings.TrimSuffix(nameLower, ":latest") == targetLower ||
-			strings.HasPrefix(nameLower, "gemma4:26b") ||
-			strings.HasPrefix(nameLower, "gemma-4-26b-it") {
+			strings.TrimSuffix(nameLower, ":latest") == targetLower {
+			return true, nil
+		}
+		if targetLower == defaultLower &&
+			(strings.HasPrefix(nameLower, "gemma4:26b") || strings.HasPrefix(nameLower, "gemma-4-26b-it")) {
 			return true, nil
 		}
 	}
@@ -568,34 +638,38 @@ func pullOllamaModelIfNeeded(ctx context.Context, ollamaBin, baseURL, aiPort, mo
 	}
 
 	// 1. If the user provided a direct file path via the -modelId flag
-	if info, err := os.Stat(modelIdentifier); err == nil && !info.IsDir() {
-		return provisionOfflineManifest(ctx, ollamaBin, aiPort, targetModel, modelIdentifier)
+	if ollamaBin != "" {
+		if info, err := os.Stat(modelIdentifier); err == nil && !info.IsDir() {
+			return provisionOfflineManifest(ctx, ollamaBin, aiPort, targetModel, modelIdentifier)
+		}
 	}
 
-	// 2. Auto-detect orphaned model weights blob (> 2GB) in LLM_HOME/models/blobs
-	blobsDir := filepath.Join(modelsDir, "blobs")
-	var largestBlob string
-	var maxSize int64
+	// 2. Auto-detect orphaned model weights blob (> 2GB) in LLM_HOME/models/blobs for default model only
+	if ollamaBin != "" && targetModel == DefaultOllamaModel {
+		blobsDir := filepath.Join(modelsDir, "blobs")
+		var largestBlob string
+		var maxSize int64
 
-	_ = filepath.Walk(blobsDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && info.Size() > maxSize {
-			maxSize = info.Size()
-			largestBlob = path
-		}
-		return nil
-	})
-
-	// If we found the ~16GB file (e.g. sha256-a8bdd...), rebuild manifest offline
-	if maxSize > 2*1024*1024*1024 { // > 2 GB threshold
-		fmt.Printf("⚠️  [Ollama] Manifest missing, but found %.1f GB blob on disk. Rebuilding manifest offline...\n", float64(maxSize)/(1024*1024*1024))
-		if err := provisionOfflineManifest(ctx, ollamaBin, aiPort, targetModel, largestBlob); err == nil {
-			fmt.Printf("✅ [Ollama] Offline manifest populated successfully.\n")
-			if targetModel != "gemma4:26b" {
-				_ = aliasOllamaModel(ctx, baseURL, targetModel, "gemma4:26b")
+		_ = filepath.Walk(blobsDir, func(path string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() && info.Size() > maxSize {
+				maxSize = info.Size()
+				largestBlob = path
 			}
 			return nil
+		})
+
+		// If we found the ~16GB file (e.g. sha256-a8bdd...), rebuild manifest offline
+		if maxSize > 2*1024*1024*1024 { // > 2 GB threshold
+			fmt.Printf("⚠️  [Ollama] Manifest missing, but found %.1f GB blob on disk. Rebuilding manifest offline...\n", float64(maxSize)/(1024*1024*1024))
+			if err := provisionOfflineManifest(ctx, ollamaBin, aiPort, targetModel, largestBlob); err == nil {
+				fmt.Printf("✅ [Ollama] Offline manifest populated successfully.\n")
+				if targetModel != "gemma4:26b" {
+					_ = aliasOllamaModel(ctx, baseURL, targetModel, "gemma4:26b")
+				}
+				return nil
+			}
+			fmt.Printf("⚠️  [Ollama] Offline recovery failed, falling back to network pull...\n")
 		}
-		fmt.Printf("⚠️  [Ollama] Offline recovery failed, falling back to network pull...\n")
 	}
 
 	candidates := []string{targetModel}
@@ -616,7 +690,7 @@ func pullOllamaModelIfNeeded(ctx context.Context, ollamaBin, baseURL, aiPort, mo
 				fmt.Printf("🔗 [Ollama] Aliasing %q -> %q...\n", candidate, targetModel)
 				_ = aliasOllamaModel(ctx, baseURL, candidate, targetModel)
 			}
-			if candidate != "gemma4:26b" {
+			if targetModel == DefaultOllamaModel && candidate != "gemma4:26b" {
 				_ = aliasOllamaModel(ctx, baseURL, candidate, "gemma4:26b")
 			}
 			return nil
@@ -634,6 +708,7 @@ func executeModelPullWithProgress(ctx context.Context, baseURL, ollamaBin, aiPor
 		"model":  modelTag,
 		"stream": true,
 	})
+	var httpPullErr error
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/pull", bytes.NewReader(reqBody))
 	if err == nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -658,6 +733,7 @@ func executeModelPullWithProgress(ctx context.Context, baseURL, ollamaBin, aiPor
 							tracker.finish()
 							return nil
 						}
+						httpPullErr = err
 						break
 					}
 					if evt.Error != "" {
@@ -673,11 +749,29 @@ func executeModelPullWithProgress(ctx context.Context, baseURL, ollamaBin, aiPor
 					}
 				}
 				tracker.finish()
+			} else {
+				httpPullErr = fmt.Errorf("ollama HTTP pull returned status %d", resp.StatusCode)
 			}
+		} else {
+			httpPullErr = doErr
 		}
+	} else {
+		httpPullErr = err
 	}
 
-	// Fallback to CLI pull if HTTP stream encountered a transport issue
+	// Fallback to CLI pull only when an ollama binary is available
+	cliBin := ollamaBin
+	if cliBin == "" {
+		if pathBin, lookErr := exec.LookPath("ollama"); lookErr == nil {
+			cliBin = pathBin
+		}
+	}
+	if cliBin == "" {
+		if httpPullErr != nil {
+			return httpPullErr
+		}
+		return fmt.Errorf("ollama binary not found for CLI pull fallback")
+	}
 	ollamaDir, err := GetOllamaDir()
 	if err != nil {
 		return err
@@ -687,7 +781,7 @@ func executeModelPullWithProgress(ctx context.Context, baseURL, ollamaBin, aiPor
 		return err
 	}
 	fmt.Printf("\n🔄 [Ollama] Running CLI pull for %q...\n", modelTag)
-	pullCmd := exec.CommandContext(ctx, ollamaBin, "pull", modelTag)
+	pullCmd := exec.CommandContext(ctx, cliBin, "pull", modelTag)
 	pullCmd.Dir = ollamaDir
 	pullCmd.Env = env
 	pullCmd.Stdout = os.Stdout
@@ -719,6 +813,7 @@ func downloadFile(ctx context.Context, url, dest string) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", "valluvapp-vappu")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -733,7 +828,6 @@ func downloadFile(ctx context.Context, url, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 
 	if resp.ContentLength > 0 {
 		tracker := newProgressTracker()
@@ -746,10 +840,15 @@ func downloadFile(ctx context.Context, url, dest string) error {
 			},
 		}
 		_, err = io.Copy(out, pr)
-		return err
+	} else {
+		_, err = io.Copy(out, resp.Body)
 	}
-
-	_, err = io.Copy(out, resp.Body)
+	if cerr := out.Close(); err == nil && cerr != nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dest)
+	}
 	return err
 }
 
@@ -802,7 +901,7 @@ func unzip(src, dest string) error {
 	return nil
 }
 
-// extractTarGz safely extracts a tar.gz archive while guarding against Tar Slip path traversal vulnerabilities.
+// extractTarGz safely extracts a tar.gz archive into dest.
 func extractTarGz(src, dest string) error {
 	file, err := os.Open(src)
 	if err != nil {
@@ -816,8 +915,34 @@ func extractTarGz(src, dest string) error {
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
+	return extractTar(gzr, dest)
+}
+
+// extractTarZst safely extracts a zstd-compressed tar archive (.tar.zst) into dest.
+func extractTarZst(src, dest string) error {
+	file, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	zr, err := zstd.NewReader(file)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	return extractTar(zr, dest)
+}
+
+// extractTar safely extracts tar entries from r into dest while guarding against Tar Slip traversal.
+func extractTar(r io.Reader, dest string) error {
+	tr := tar.NewReader(r)
 	cleanDest := filepath.Clean(dest)
+
+	isWithinDest := func(p string) bool {
+		return p == cleanDest || strings.HasPrefix(p, cleanDest+string(os.PathSeparator))
+	}
 
 	for {
 		header, err := tr.Next()
@@ -829,7 +954,7 @@ func extractTarGz(src, dest string) error {
 		}
 
 		target := filepath.Join(cleanDest, header.Name)
-		if !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) && target != cleanDest {
+		if !isWithinDest(target) {
 			return fmt.Errorf("illegal file path in tar archive (tar slip attempt): %s", header.Name)
 		}
 
@@ -842,7 +967,12 @@ func extractTarGz(src, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}
-			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode))
+			_ = os.Remove(target)
+			mode := os.FileMode(header.Mode)
+			if mode == 0 {
+				mode = 0644
+			}
+			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 			if err != nil {
 				return err
 			}
@@ -850,9 +980,36 @@ func extractTarGz(src, dest string) error {
 				outFile.Close()
 				return err
 			}
-			outFile.Close()
+			if err := outFile.Close(); err != nil {
+				return err
+			}
 		case tar.TypeSymlink:
-			_ = os.Symlink(header.Linkname, target)
+			resolved := header.Linkname
+			if !filepath.IsAbs(resolved) {
+				resolved = filepath.Join(filepath.Dir(target), header.Linkname)
+			}
+			if !isWithinDest(filepath.Clean(resolved)) {
+				return fmt.Errorf("illegal symlink target in tar archive: %s -> %s", header.Name, header.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(header.Linkname, target); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			linkTarget := filepath.Join(cleanDest, header.Linkname)
+			if !isWithinDest(linkTarget) {
+				return fmt.Errorf("illegal hardlink target in tar archive: %s -> %s", header.Name, header.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Link(linkTarget, target); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

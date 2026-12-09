@@ -7,6 +7,15 @@ import (
 	"valluvapp/core"
 )
 
+type exitCodeError struct {
+	core.Err
+	code int
+}
+
+func (e *exitCodeError) ExitCode() int {
+	return e.code
+}
+
 func asCommandName(name string) string {
 	return core.PrefixString(NAMESPACE, name)
 }

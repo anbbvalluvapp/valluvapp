@@ -1,9 +1,10 @@
 {
   "app": {
     "brand": "VALLUVAPP ADMIN",
-    "pageTitle": "valluvapp admin",
-    "pageTitleTenant": "valluvapp admin - {tenant}",
+    "pageTitle": "valluvapp - TheAdmin",
+    "pageTitleTenant": "{tenant}:valluvapp - TheAdmin",
     "appAuthBadge": "செயலி அங்கீகாரம்: {mode}",
+    "rbacBadge": "RBAC: {mode}",
     "localeLabel": "மொழி",
     "changePasswordTitle": "நிர்வாக கடவுச்சொல்லை மாற்று",
     "signOut": "வெளியேறு"
@@ -158,7 +159,9 @@
     "roles": "பங்குகள்",
     "scopegroups": "வரம்புக் குழுக்கள்",
     "ura": "பங்கு ஒதுக்கீடுகள்",
+    "rolepermissions": "பங்கு அனுமதிகள்",
     "usergroups": "பயனர் குழுக்கள்",
+    "selfcareusers": "சுய-சேவை பயனர்கள்",
     "refdata": "குறிப்புத் தரவு",
     "categories": "வகைகள்",
     "batchruns": "தொகுப்பு இயக்கங்கள்"
@@ -171,6 +174,12 @@
     "email": "மின்னஞ்சல்",
     "sex": "பாலினம்",
     "primaryPhone": "முதன்மை தொலைபேசி",
+    "phone": "தொலைபேசி",
+    "loginId": "உள்நுழைவு ஐடி",
+    "rootModule": "மூலத் தொகுதி",
+    "rootEntity": "மூல உருப்படி",
+    "rootEntityId": "மூல பதிவு ஐடி",
+    "verifiedVia": "சரிபார்ப்பு முறை",
     "since": "தொடக்கம்",
     "till": "முடிவு",
     "category": "வகை",
@@ -224,5 +233,29 @@
     "endedAtUtc": "முடிந்த நேரம் (UTC)",
     "errorFilePath": "பிழை கோப்பு பாதை",
     "summary": "சுருக்கம்"
+  },
+  "rbac": {
+    "title": "பங்கு உருப்படி அனுமதிகள்",
+    "subtitle": "ஒவ்வொரு பங்குக்கும் உருப்படி மற்றும் மாதிரி அடிப்படையிலான RBAC விதிகளை அமைக்கவும்",
+    "roleLabel": "பங்கு",
+    "patternRulesTitle": "மாதிரி & வைல்ட்கார்டு விதிகள்",
+    "patternRulesHint": "*, glob மாதிரிகள் (hc*, Claim*, *Bill*) மற்றும் காற்புள்ளி பட்டியல்களை ஆதரிக்கிறது.",
+    "presetReadAll": "+ *.* வாசிப்பு மட்டும்",
+    "presetFullAll": "+ *.* முழு அணுகல்",
+    "modulePattern": "தொகுதி மாதிரி",
+    "entityPattern": "உருப்படி மாதிரி",
+    "addPatternBtn": "+ விதியைச் சேர்",
+    "clearBtn": "அழி",
+    "matrixTitle": "தொகுதி & உருப்படி அணி",
+    "filterEntitiesPlaceholder": "தொகுதிகள் அல்லது உருப்படிகளை வடிகட்டவும்...",
+    "entityCol": "உருப்படி",
+    "allCol": "அனைத்தும்",
+    "CanRead": "வாசி",
+    "CanCreate": "உருவாக்கு",
+    "CanUpdate": "புதுப்பி",
+    "CanDelete": "நீக்கு",
+    "patternRequiredError": "தொகுதி மற்றும் உருப்படி மாதிரிகள் தேவை.",
+    "actionRequiredError": "குறைந்தது ஒரு அனுமதியையாவது தேர்ந்தெடுக்கவும்.",
+    "savedNotice": "{count} அனுமதி விதி மாற்றங்கள் சேமிக்கப்பட்டன."
   }
 }

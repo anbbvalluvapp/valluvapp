@@ -2,44 +2,21 @@ package common
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"strings"
-	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // =============================================================================
 // DOMAIN TYPES & CONTRACTS
 // =============================================================================
 
-const MODULE_NAME = "common"
-
-type APIResponse struct {
-	Status  string      `json:"status"`
-	Data    interface{} `json:"data,omitempty"`
-	Error   string      `json:"error,omitempty"`
-	Message string      `json:"message,omitempty"`
-}
-
-type UIModel struct {
-	ID      string             `json:"id"`
-	Title   string             `json:"title"`
-	Fields  []FieldDefinition  `json:"fields"`
-	Actions []ActionDefinition `json:"actions"`
-}
-
-type FieldDefinition struct {
-	ID          string   `json:"id"`
-	Type        string   `json:"type"`
-	Label       string   `json:"label"`
-	Placeholder string   `json:"placeholder"`
-	Options     []string `json:"options,omitempty"`
-}
-
-type ActionDefinition struct {
-	ID      string `json:"id"`
-	Label   string `json:"label"`
-	Variant string `json:"variant"`
-}
+const (
+	MODULE_NAME       = "common"
+	MinPasswordLength = 8
+)
 
 // --- Identity Layer ---
 
@@ -53,29 +30,40 @@ type User struct {
 	Preferences  map[string]any `json:"preferences,omitempty"`
 }
 
-type UserStore interface {
-	ValidateCredentials(tenantId, userId, password string) (*User, error)
-	GetUserByID(userId string) (*User, error)
-}
-
-type TokenClaims struct {
-	UserID    string    `json:"userId"`
-	Username  string    `json:"username"`
-	ExpiresAt time.Time `json:"expiresAt"`
-}
-
 func HashWithSHA256(text string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func firstN(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		r = r[:n]
+// IsBcryptHash reports whether stored looks like a standard 60-char bcrypt hash.
+func IsBcryptHash(stored string) bool {
+	s := strings.TrimSpace(stored)
+	return len(s) == 60 && (strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$"))
+}
+
+// HashPassword hashes plaintext using salted bcrypt at DefaultCost.
+func HashPassword(plaintext string) (string, error) {
+	h, err := bcrypt.GenerateFromPassword([]byte(plaintext), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
 	}
-	return string(r)
+	return string(h), nil
+}
+
+// VerifyPassword verifies plaintext against storedHash (bcrypt or legacy unsalted SHA-256).
+// When a legacy SHA-256 hash matches, needsUpgrade is true so callers can transparently rehash.
+func VerifyPassword(storedHash, plaintext string) (ok bool, needsUpgrade bool) {
+	stored := strings.TrimSpace(storedHash)
+	if stored == "" {
+		return false, false
+	}
+	if IsBcryptHash(stored) {
+		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(plaintext)) == nil, false
+	}
+	legacy := HashWithSHA256(plaintext)
+	matched := subtle.ConstantTimeCompare([]byte(strings.ToLower(stored)), []byte(legacy)) == 1
+	return matched, matched
 }
 
 // CreateUserID builds an ID from the first 3 chars of first

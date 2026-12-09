@@ -6,7 +6,7 @@ import DashboardSearch from './DashboardSearch.jsx';
 import LocalAgentChat from './LocalAgentChat.jsx';
 import { useI18n } from '../services/i18n.jsx';
 import { onOpenEntityTab } from '../services/workspaceEvents.js';
-import { loadTenantSchema } from '../services/entityMetadata.js';
+import { loadTenantSchema, canEntityAction } from '../services/entityMetadata.js';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import ThemeBar from './ThemeBar.jsx';
 
@@ -212,6 +212,12 @@ export default function WorkspaceShell({ session, uiModels, theme = 'light', onC
         const mnemonic = session?.tenantMnemonic;
         const currentUser = session?.user;
         if (!mnemonic) return;
+        await loadTenantSchema(mnemonic);
+        if (!canEntityAction('ServiceRequest', 'READ')) {
+            setServiceRequests([]);
+            setSrLoading(false);
+            return;
+        }
         setSrLoading(true);
         setSrError(null);
         try {

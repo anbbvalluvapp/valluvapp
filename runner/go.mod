@@ -14,6 +14,7 @@ require (
 	valluvapp/logging v0.0.0
 	valluvapp/modules v0.0.0-00010101000000-000000000000
 	valluvapp/persistence v0.0.0
+	valluvapp/shared v0.0.0
 )
 
 require (
@@ -53,7 +54,6 @@ require (
 	golang.org/x/text v0.40.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
-	valluvapp/shared v0.0.0 // indirect
 )
 
 replace valluvapp/core => ../core

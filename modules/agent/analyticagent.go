@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -14,7 +16,27 @@ import (
 	"valluvapp/dmodels/coremodel"
 	"valluvapp/modules"
 	modbase "valluvapp/modules/base"
+	"valluvapp/shared"
 )
+
+// OLAPToolCall represents a single structured OLAP tool invocation requested by the planner.
+type OLAPToolCall struct {
+	ToolName   string         `json:"tool_name"`
+	Args       map[string]any `json:"args,omitempty"`
+	PeriodExpr string         `json:"period_expr,omitempty"`
+	GeoExpr    string         `json:"geo_expr,omitempty"`
+	RoleHint   string         `json:"role_hint,omitempty"`
+	SubQuery   string         `json:"sub_query,omitempty"`
+}
+
+// OLAPLLMDecision represents the planner's structured next-step decision in AnalyticAgent.
+type OLAPLLMDecision struct {
+	Action    string         `json:"action"` // "call_tools" | "call_tool" | "broaden" | "respond" | "deny"
+	ToolCalls []OLAPToolCall `json:"tool_calls,omitempty"`
+	ToolName  string         `json:"tool_name,omitempty"`
+	Args      map[string]any `json:"args,omitempty"`
+	Message   string         `json:"message,omitempty"`
+}
 
 // OLAPDisplayConfig provides explicit, server-resolved display parameters (axes, labels,
 // dimensions, measures, series fields, and columns) so the UI can render any chart or grid without guessing.
@@ -43,8 +65,9 @@ type OLAPVisualizationArtifact struct {
 	UIRepresentation string             `json:"ui_representation"`
 	UIConfig         map[string]string  `json:"ui_config,omitempty"`
 	Display          *OLAPDisplayConfig `json:"display,omitempty"`
-	Columns          []string           `json:"columns"`
-	Rows             []map[string]any   `json:"rows"`
+	Columns          []string            `json:"columns"`
+	ColumnMeta       []shared.GridColumn `json:"column_meta,omitempty"`
+	Rows             []map[string]any    `json:"rows"`
 	RowCount         int                `json:"row_count"`
 	Truncated        bool               `json:"truncated"`
 	DurationMs       int64              `json:"duration_ms"`
@@ -398,6 +421,16 @@ func (a *AnalyticAgent) Chat(ctx context.Context, req ChatRequest) (*ChatRespons
 				wg.Add(1)
 				go func(i int, item resolvedCall) {
 					defer wg.Done()
+					defer func() {
+						if r := recover(); r != nil {
+							stack := debug.Stack()
+							_, _ = fmt.Fprintf(os.Stderr, "[olap] tool %s panic recovered: %v\n%s\n", item.tool.Name, r, stack)
+							if logger != nil {
+								logger.Error(MODULE_NAME, "olap.tool.panic", ctx, item.tool.Name, r, string(stack))
+							}
+							outcomes[i].err = core.AsErr(core.ErrSystem, fmt.Sprintf("tool %s panicked: %v", item.tool.Name, r))
+						}
+					}()
 					art, ted, qErr := a.Executor.ExecuteWithOptions(ctx, item.tool, item.args, entitlements, item.opts)
 					outcomes[i] = callOutcome{artifact: art, ted: ted, err: qErr}
 				}(idx, vc)
@@ -411,6 +444,9 @@ func (a *AnalyticAgent) Chat(ctx context.Context, req ChatRequest) (*ChatRespons
 				vc := validCalls[idx]
 				if out.err != nil {
 					lastErr = out.err
+					if out.ted.ToolName != "" {
+						toolDetails = append(toolDetails, out.ted)
+					}
 					if out.err.Code() == ErrAnalyticsAccessDenied {
 						denialNotes = append(denialNotes, fmt.Sprintf("%s: %s", vc.tool.Name, cleanOLAPErrorMessage(out.err)))
 					} else {
@@ -528,9 +564,12 @@ func (a *AnalyticAgent) ResolveUserEntitlements(ctx context.Context) map[string]
 	displayName := userID
 
 	if coreMod, cerr := modules.GetCoreModule(); cerr == nil && coreMod != nil && strings.TrimSpace(userID) != "" {
+		// Internal entitlement lookup must bypass caller CRUD RBAC since business roles
+		// cannot directly read core.ScopeGroup, core.Role, or core.UserRoleAssignment.
+		internalCtx := core.WithAuthChannel(ctx, core.ChannelInternal)
 		scopeGroupsByID := make(map[uint64]*coremodel.ScopeGroup)
 		childrenByParentID := make(map[uint64][]*coremodel.ScopeGroup)
-		sgResp := coreMod.Execute(ctx, &modules.Request{
+		sgResp := coreMod.Execute(internalCtx, &modules.Request{
 			Path:         "sg",
 			Method:       http.MethodGet,
 			Params:       map[string][]string{"depth": {"1"}, "pageSize": {"500"}, "limit": {"500"}},
@@ -549,7 +588,7 @@ func (a *AnalyticAgent) ResolveUserEntitlements(ctx context.Context) map[string]
 			}
 		}
 
-		resp := coreMod.Execute(ctx, &modules.Request{
+		resp := coreMod.Execute(internalCtx, &modules.Request{
 			Path:         fmt.Sprintf("u/UserId=%s", url.QueryEscape(userID)),
 			Method:       http.MethodGet,
 			Params:       map[string][]string{"depth": {"2"}},

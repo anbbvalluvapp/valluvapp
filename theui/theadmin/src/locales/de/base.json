@@ -1,9 +1,10 @@
 {
   "app": {
     "brand": "VALLUVAPP ADMIN",
-    "pageTitle": "valluvapp admin",
-    "pageTitleTenant": "valluvapp admin - {tenant}",
+    "pageTitle": "valluvapp - TheAdmin",
+    "pageTitleTenant": "{tenant}:valluvapp - TheAdmin",
     "appAuthBadge": "App-Auth: {mode}",
+    "rbacBadge": "RBAC: {mode}",
     "localeLabel": "Sprache",
     "changePasswordTitle": "Admin-Kennwort ändern",
     "signOut": "Abmelden"
@@ -158,7 +159,9 @@
     "roles": "Rollen",
     "scopegroups": "Bereichsgruppen",
     "ura": "Rollenzuweisungen",
+    "rolepermissions": "Rollenberechtigungen",
     "usergroups": "Benutzergruppen",
+    "selfcareusers": "Self-Service-Benutzer",
     "refdata": "Referenzdaten",
     "categories": "Kategorien",
     "batchruns": "Batch-Läufe"
@@ -171,6 +174,12 @@
     "email": "E-Mail",
     "sex": "Geschlecht",
     "primaryPhone": "Telefon",
+    "phone": "Telefon",
+    "loginId": "Anmelde-ID",
+    "rootModule": "Stamm-Modul",
+    "rootEntity": "Stamm-Entität",
+    "rootEntityId": "Stamm-Datensatz-ID",
+    "verifiedVia": "Verifiziert über",
     "since": "Ab",
     "till": "Bis",
     "category": "Kategorie",
@@ -224,5 +233,29 @@
     "endedAtUtc": "Beendet am (UTC)",
     "errorFilePath": "Fehlerdateipfad",
     "summary": "Zusammenfassung"
+  },
+  "rbac": {
+    "title": "Rollen-Entitätsberechtigungen",
+    "subtitle": "Entitäts- und musterbasierte RBAC-Regeln pro Rolle konfigurieren",
+    "roleLabel": "Rolle",
+    "patternRulesTitle": "Muster- & Platzhalterregeln",
+    "patternRulesHint": "Unterstützt *, Glob-Muster (hc*, Claim*, *Bill*) und kommagetrennte Listen.",
+    "presetReadAll": "+ *.* Nur Lesen",
+    "presetFullAll": "+ *.* Vollzugriff",
+    "modulePattern": "Modulmuster",
+    "entityPattern": "Entitätsmuster",
+    "addPatternBtn": "+ Musterregel hinzufügen",
+    "clearBtn": "Leeren",
+    "matrixTitle": "Modul- & Entitätsmatrix",
+    "filterEntitiesPlaceholder": "Module oder Entitäten filtern...",
+    "entityCol": "Entität",
+    "allCol": "Alle",
+    "CanRead": "Lesen",
+    "CanCreate": "Erstellen",
+    "CanUpdate": "Aktualisieren",
+    "CanDelete": "Löschen",
+    "patternRequiredError": "Modul- und Entitätsmuster sind erforderlich.",
+    "actionRequiredError": "Mindestens eine Berechtigungsaktion auswählen.",
+    "savedNotice": "{count} Regeländerung(en) gespeichert."
   }
 }

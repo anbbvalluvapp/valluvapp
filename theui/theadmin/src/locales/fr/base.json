@@ -1,9 +1,10 @@
 {
   "app": {
     "brand": "VALLUVAPP ADMIN",
-    "pageTitle": "valluvapp admin",
-    "pageTitleTenant": "valluvapp admin - {tenant}",
+    "pageTitle": "valluvapp - TheAdmin",
+    "pageTitleTenant": "{tenant}:valluvapp - TheAdmin",
     "appAuthBadge": "Auth App : {mode}",
+    "rbacBadge": "RBAC : {mode}",
     "localeLabel": "Langue",
     "changePasswordTitle": "Changer le mot de passe admin",
     "signOut": "Déconnexion"
@@ -158,7 +159,9 @@
     "roles": "Rôles",
     "scopegroups": "Groupes de périmètre",
     "ura": "Attributions de rôles",
+    "rolepermissions": "Permissions de rôles",
     "usergroups": "Groupes d'utilisateurs",
+    "selfcareusers": "Comptes Espace Client",
     "refdata": "Données de référence",
     "categories": "Catégories",
     "batchruns": "Exécutions batch"
@@ -171,6 +174,12 @@
     "email": "E-mail",
     "sex": "Sexe",
     "primaryPhone": "Téléphone",
+    "phone": "Téléphone",
+    "loginId": "Identifiant client",
+    "rootModule": "Module racine",
+    "rootEntity": "Entité racine",
+    "rootEntityId": "ID d'enregistrement racine",
+    "verifiedVia": "Vérifié via",
     "since": "Depuis",
     "till": "Jusqu'au",
     "category": "Catégorie",
@@ -224,5 +233,29 @@
     "endedAtUtc": "Terminé le (UTC)",
     "errorFilePath": "Chemin fichier d'erreurs",
     "summary": "Résumé"
+  },
+  "rbac": {
+    "title": "Permissions des entités par rôle",
+    "subtitle": "Configurer les règles RBAC par entité et par motif pour chaque rôle",
+    "roleLabel": "Rôle",
+    "patternRulesTitle": "Règles de motifs & jokers",
+    "patternRulesHint": "Prend en charge *, les motifs glob (hc*, Claim*, *Bill*) et listes séparées par virgules.",
+    "presetReadAll": "+ *.* Lecture seule",
+    "presetFullAll": "+ *.* Accès complet",
+    "modulePattern": "Motif module",
+    "entityPattern": "Motif entité",
+    "addPatternBtn": "+ Ajouter une règle",
+    "clearBtn": "Effacer",
+    "matrixTitle": "Matrice Modules & Entités",
+    "filterEntitiesPlaceholder": "Filtrer modules ou entités...",
+    "entityCol": "Entité",
+    "allCol": "Tout",
+    "CanRead": "Lire",
+    "CanCreate": "Créer",
+    "CanUpdate": "Modifier",
+    "CanDelete": "Supprimer",
+    "patternRequiredError": "Les motifs module et entité sont requis.",
+    "actionRequiredError": "Sélectionnez au moins une action.",
+    "savedNotice": "{count} modification(s) enregistrée(s)."
   }
 }

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { uiModels } from './services/metadata.js';
+import { clearTenantSchemaCache } from './services/entityMetadata.js';
 import { getTenantMnemonic, getTenantRecord, fetchTenantRecord, startTenantHeartbeat, isTenantActive } from './services/tenant.js';
 import { setSessionCallbacks, apiSavePreferences, apiGetSession, apiLogout, broadcastSessionEvent, SESSION_CHANNEL } from './services/apiClient.js';
 import { generateConversationId } from './services/localAgent.js';
@@ -118,11 +119,11 @@ function AppContent() {
         return () => { active = false; };
     }, [tenant, isOlapWindow]);
 
-    // Dynamically update document title to active tenant mnemonic: valluvapp - <mnemonic>
+    // Dynamically update document title to active tenant mnemonic: <mnemonic>:valluvapp - TheApp
     useEffect(() => {
-        const activeMnemonic = session?.tenantMnemonic || tenant;
-        document.title = activeMnemonic ? `valluvapp - ${activeMnemonic.toLowerCase()}` : 'valluvapp';
-    }, [session?.tenantMnemonic, tenant]);
+        const activeMnemonic = (session?.tenantMnemonic || tenant || '').trim().toLowerCase();
+        document.title = activeMnemonic ? `${activeMnemonic}:valluvapp - TheApp` : 'valluvapp - TheApp';
+    }, [session?.tenantMnemonic, tenant, isOlapWindow]);
 
     // Hook session state to API client (sliding renewals and 401 unauth)
     useEffect(() => {
@@ -178,6 +179,7 @@ function AppContent() {
     }, [session?.tenantMnemonic, session?.userId, isOlapWindow]);
 
     const handleTenantInactive = (msg) => {
+        clearTenantSchemaCache();
         broadcastSessionEvent('LOGOUT');
         setSession(null);
         setReauthOpen(false);
@@ -223,6 +225,7 @@ function AppContent() {
     }, [reauthOpen, reauthReason, session, isOlapWindow]);
 
     const handleLogin = (userData, selectedLocale, tenantMnemonic, tenantModules = [], initialTtl = null, loginSessionId = '') => {
+        clearTenantSchemaCache();
         const prefs = userData?.preferences || userData?.Preferences || {};
         const effectiveLocale = (typeof prefs.locale === 'string' && prefs.locale.trim()) ? prefs.locale.trim() : selectedLocale;
         setLocale(effectiveLocale);
@@ -260,6 +263,7 @@ function AppContent() {
     };
 
     const handleLogout = async () => {
+        clearTenantSchemaCache();
         const activeMnemonic = session?.tenantMnemonic || tenant;
         await apiLogout(activeMnemonic);
         broadcastSessionEvent('LOGOUT');

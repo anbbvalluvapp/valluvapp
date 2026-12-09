@@ -95,6 +95,42 @@ services:
       - anbbvanet
     restart: unless-stopped
 
+  # Isolated Customer Self-Care Services Backend (/api/:mnemonic/sc/*)
+  theselfsvcs:
+    image: valluvapp/thesvcs:latest
+    command: ["startself", "-port", "9680"]
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+      - ../../runtime/logging.json:/app/core/logging.json:ro
+      - ../../runtime/system.env:/app/core/system.env:ro
+    expose:
+      - "9680"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9680/health || exit 1"]
+      interval: 60s
+      timeout: 2s
+      retries: 2
+      start_period: 5s
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
+  # Standalone Customer Self-Care UI (exposed on host port 9580, zero shared React code)
+  theself:
+    image: valluvapp/theself:latest
+    ports:
+      - "9580:80"
+    volumes:
+      - ../../runtime/tenants:/app/tenants:ro
+      - ../../runtime/logs:/app/logs
+    depends_on:
+      theselfsvcs:
+        condition: service_healthy
+    networks:
+      - anbbvanet
+    restart: unless-stopped
+
 networks:
   anbbvanet:
     name: anbbvanet

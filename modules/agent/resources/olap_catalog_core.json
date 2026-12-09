@@ -1,0 +1,275 @@
+{
+  "module": "core",
+  "tools": [
+    {
+      "name": "service_requests_analysis",
+      "kind": "cube",
+      "title": "Service Requests Analytical Cube",
+      "category": "Service Desk",
+      "entity": "ServiceRequest",
+      "roles": ["ADMIN", "MANAGER", "CS_DIRECTOR", "CS_MANAGER", "OPS_MANAGER"],
+      "period_column": "olap_event_date",
+      "sample_prompt": "Break down service requests by status, severity, priority, assigned group, assignee, category, or monthly trend",
+      "description": "Composable single-table service request analytical cube. Slice ticket counts (total, open, closed/resolved) by 1 or 2 dimensions: status, severity, priority, kind, assigned_group, assigned_user, category, entity_type, or month for [start_date..end_date].",
+      "cube": {
+        "table": "core_o_.service_request",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE"
+        ],
+        "max_dims": 2,
+        "default_dim": "status",
+        "dimension_order": ["status", "severity", "priority", "kind", "assigned_group", "assigned_user", "category", "entity_type", "month"],
+        "dimensions": {
+          "status": {
+            "label": "status",
+            "select": "COALESCE(status, 'OPEN')",
+            "viz": "bar"
+          },
+          "severity": {
+            "label": "severity",
+            "select": "COALESCE(severity, 'MEDIUM')",
+            "viz": "bar"
+          },
+          "priority": {
+            "label": "priority",
+            "select": "COALESCE(priority, 'P3')",
+            "viz": "bar"
+          },
+          "kind": {
+            "label": "kind",
+            "select": "COALESCE(kind, 'REQUEST')",
+            "viz": "pie"
+          },
+          "assigned_group": {
+            "label": "assigned_group_code",
+            "select": "COALESCE(NULLIF(assigned_group_code, ''), 'UNASSIGNED')",
+            "viz": "bar"
+          },
+          "assigned_user": {
+            "label": "assigned_user_user_id",
+            "select": "COALESCE(NULLIF(assigned_user_user_id, ''), 'UNASSIGNED')",
+            "default_limit": 15,
+            "viz": "grid"
+          },
+          "category": {
+            "label": "category_code",
+            "select": "COALESCE(NULLIF(category_code, ''), 'UNCATEGORIZED')",
+            "viz": "bar"
+          },
+          "entity_type": {
+            "label": "entity_type_name",
+            "select": "COALESCE(NULLIF(entity_type_name, ''), 'GENERAL')",
+            "viz": "bar"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          }
+        },
+        "measure_order": ["request_count", "open_count", "closed_count"],
+        "measures": {
+          "request_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true,
+            "primary": true
+          },
+          "open_count": {
+            "agg": "SUM",
+            "expr": "CASE WHEN UPPER(COALESCE(status, '')) NOT IN ('CLOSED', 'RESOLVED') THEN 1 ELSE 0 END",
+            "default_selected": true
+          },
+          "closed_count": {
+            "agg": "SUM",
+            "expr": "CASE WHEN UPPER(COALESCE(status, '')) IN ('CLOSED', 'RESOLVED') THEN 1 ELSE 0 END",
+            "default_selected": true
+          }
+        }
+      }
+    },
+    {
+      "name": "sr_aging_backlog",
+      "kind": "sql",
+      "title": "Service Request Open Backlog Aging",
+      "category": "Service Desk",
+      "entity": "ServiceRequest",
+      "roles": ["ADMIN", "MANAGER", "CS_DIRECTOR", "CS_MANAGER", "OPS_MANAGER"],
+      "period_column": "olap_event_date",
+      "ui_representation": "bar",
+      "ui_config": { "x": "aging_bucket", "y": "open_count" },
+      "sample_prompt": "Show open service request backlog grouped by aging buckets",
+      "description": "Open service request backlog bucketed by ticket age (0-1d, 2-3d, 4-7d, 8-14d, 15-30d, 30+d) with critical/high counts and average age in days for [start_date..end_date].",
+      "sql_by_dialect": {
+        "postgres": "SELECT CASE WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0 <= 1 THEN '0-1d' WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0 <= 3 THEN '2-3d' WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0 <= 7 THEN '4-7d' WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0 <= 14 THEN '8-14d' WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0 <= 30 THEN '15-30d' ELSE '30+d' END AS aging_bucket, COUNT(*) AS open_count, SUM(CASE WHEN UPPER(COALESCE(severity, '')) IN ('CRITICAL', 'HIGH') THEN 1 ELSE 0 END) AS critical_or_high_count, ROUND(CAST(COALESCE(AVG(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - opening_date)) / 86400.0), 0) AS DECIMAL(18, 4)), 1) AS avg_age_days FROM core_o_.service_request WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE AND UPPER(COALESCE(status, '')) NOT IN ('CLOSED', 'RESOLVED') GROUP BY 1 ORDER BY avg_age_days ASC",
+        "mysql": "SELECT CASE WHEN TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0 <= 1 THEN '0-1d' WHEN TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0 <= 3 THEN '2-3d' WHEN TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0 <= 7 THEN '4-7d' WHEN TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0 <= 14 THEN '8-14d' WHEN TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0 <= 30 THEN '15-30d' ELSE '30+d' END AS aging_bucket, COUNT(*) AS open_count, SUM(CASE WHEN UPPER(COALESCE(severity, '')) IN ('CRITICAL', 'HIGH') THEN 1 ELSE 0 END) AS critical_or_high_count, ROUND(CAST(COALESCE(AVG(TIMESTAMPDIFF(HOUR, opening_date, CURRENT_TIMESTAMP) / 24.0), 0) AS DECIMAL(18, 4)), 1) AS avg_age_days FROM core_o_.service_request WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE AND UPPER(COALESCE(status, '')) NOT IN ('CLOSED', 'RESOLVED') GROUP BY 1 ORDER BY avg_age_days ASC"
+      }
+    },
+    {
+      "name": "sr_resolution_metrics",
+      "kind": "sql",
+      "title": "Service Request Resolution Time Metrics",
+      "category": "Service Desk",
+      "entity": "ServiceRequest",
+      "roles": ["ADMIN", "MANAGER", "CS_DIRECTOR", "CS_MANAGER", "OPS_MANAGER"],
+      "period_column": "olap_event_date",
+      "ui_representation": "grid",
+      "ui_config": { "x": "assigned_group_code", "y": "avg_resolution_hours" },
+      "sample_prompt": "Show average, minimum, and maximum service request resolution hours by group, category, and severity",
+      "description": "Resolution turnaround time metrics (resolved count, avg/min/max resolution hours) for closed/resolved service requests grouped by assigned_group_code, category_code, and severity for [start_date..end_date].",
+      "sql_by_dialect": {
+        "postgres": "SELECT COALESCE(NULLIF(assigned_group_code, ''), 'UNASSIGNED') AS assigned_group_code, COALESCE(NULLIF(category_code, ''), 'UNCATEGORIZED') AS category_code, COALESCE(severity, 'MEDIUM') AS severity, COUNT(*) AS resolved_count, ROUND(CAST(COALESCE(AVG(EXTRACT(EPOCH FROM (closing_date - opening_date)) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS avg_resolution_hours, ROUND(CAST(COALESCE(MIN(EXTRACT(EPOCH FROM (closing_date - opening_date)) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS min_resolution_hours, ROUND(CAST(COALESCE(MAX(EXTRACT(EPOCH FROM (closing_date - opening_date)) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS max_resolution_hours FROM core_o_.service_request WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE AND closing_date IS NOT NULL GROUP BY 1, 2, 3 ORDER BY resolved_count DESC",
+        "mysql": "SELECT COALESCE(NULLIF(assigned_group_code, ''), 'UNASSIGNED') AS assigned_group_code, COALESCE(NULLIF(category_code, ''), 'UNCATEGORIZED') AS category_code, COALESCE(severity, 'MEDIUM') AS severity, COUNT(*) AS resolved_count, ROUND(CAST(COALESCE(AVG(TIMESTAMPDIFF(SECOND, opening_date, closing_date) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS avg_resolution_hours, ROUND(CAST(COALESCE(MIN(TIMESTAMPDIFF(SECOND, opening_date, closing_date) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS min_resolution_hours, ROUND(CAST(COALESCE(MAX(TIMESTAMPDIFF(SECOND, opening_date, closing_date) / 3600.0), 0) AS DECIMAL(18, 4)), 2) AS max_resolution_hours FROM core_o_.service_request WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE AND closing_date IS NOT NULL GROUP BY 1, 2, 3 ORDER BY resolved_count DESC"
+      }
+    },
+    {
+      "name": "sr_status_dwell_time",
+      "kind": "sql",
+      "title": "Service Request Status Dwell Time",
+      "category": "Service Desk",
+      "entity": "ServiceRequest",
+      "roles": ["ADMIN", "MANAGER", "CS_DIRECTOR", "CS_MANAGER", "OPS_MANAGER"],
+      "period_column": "olap_event_date",
+      "ui_representation": "bar",
+      "ui_config": { "x": "stage", "y": "avg_dwell_hours" },
+      "sample_prompt": "How long do service requests stay in each status before transitioning?",
+      "description": "Longitudinal SCD2 turnaround dwell time (avg hours) by prior service request status before transitioning for [start_date..end_date].",
+      "sql": "SELECT COALESCE(olap_prev_status, status, 'INITIAL') AS stage, COUNT(*) AS transitions, ROUND(CAST(COALESCE(AVG(olap_dwell_seconds), 0) / 3600.0 AS DECIMAL(18, 4)), 2) AS avg_dwell_hours FROM core_o_.service_request WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_dwell_seconds IS NOT NULL GROUP BY 1 ORDER BY avg_dwell_hours DESC"
+    },
+    {
+      "name": "usage_tokens_and_cost_cube",
+      "kind": "cube",
+      "title": "LLM Token Consumption Cube",
+      "category": "Platform Usage",
+      "entity": "UsageLedger",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "sample_prompt": "Break down LLM token consumption by provider, model, BYOK vs platform key, stop reason, hour of day, day of week, or month",
+      "description": "Composable single-table LLM usage cube. Slice LLM call counts, input/output/cached/thinking/total tokens, and reasoning loops by 1 or 2 dimensions: provider, model, key_source, stop_reason, hour_of_day, day_of_week, or month for [start_date..end_date].",
+      "cube": {
+        "table": "core_o_.usage_ledger",
+        "base_where": [
+          "tenant_mnemonic = :_tenant_mnemonic",
+          "olap_is_current = TRUE",
+          "category = 'LLM_CALL'"
+        ],
+        "max_dims": 2,
+        "default_dim": "provider",
+        "dimension_order": ["provider", "model", "key_source", "stop_reason", "hour_of_day", "day_of_week", "month"],
+        "dimensions": {
+          "provider": {
+            "label": "provider",
+            "select": "COALESCE(NULLIF(provider, ''), 'UNKNOWN')",
+            "viz": "bar"
+          },
+          "model": {
+            "label": "model",
+            "select": "COALESCE(NULLIF(model, ''), 'DEFAULT')",
+            "default_limit": 15,
+            "viz": "bar"
+          },
+          "key_source": {
+            "label": "key_source",
+            "select": "CASE WHEN is_tenant_api_key = TRUE THEN 'BYOK' ELSE 'PLATFORM' END",
+            "viz": "pie"
+          },
+          "stop_reason": {
+            "label": "stop_reason",
+            "select": "COALESCE(NULLIF(stop_reason, ''), 'UNKNOWN')",
+            "viz": "bar"
+          },
+          "hour_of_day": {
+            "label": "hour_of_day",
+            "column": "olap_event_hour",
+            "order_col": "olap_event_hour",
+            "order_dir": "ASC",
+            "viz": "bar"
+          },
+          "day_of_week": {
+            "label": "day_of_week",
+            "select": "CASE olap_day_of_week WHEN 0 THEN 'Sun' WHEN 1 THEN 'Mon' WHEN 2 THEN 'Tue' WHEN 3 THEN 'Wed' WHEN 4 THEN 'Thu' WHEN 5 THEN 'Fri' WHEN 6 THEN 'Sat' ELSE 'Unknown' END",
+            "order_col": "olap_day_of_week",
+            "order_dir": "ASC",
+            "viz": "bar"
+          },
+          "month": {
+            "label": "month",
+            "kind": "year_month",
+            "column": "olap_event_date",
+            "order_col": "olap_year_month",
+            "order_dir": "ASC",
+            "viz": "line"
+          }
+        },
+        "measure_order": ["total_tokens", "call_count", "input_tokens", "output_tokens", "cached_tokens", "thinking_tokens", "total_loops"],
+        "measures": {
+          "call_count": {
+            "agg": "COUNT",
+            "column": "*",
+            "default_selected": true
+          },
+          "input_tokens": {
+            "agg": "SUM",
+            "column": "input_tokens",
+            "default_selected": true
+          },
+          "output_tokens": {
+            "agg": "SUM",
+            "column": "output_tokens",
+            "default_selected": true
+          },
+          "cached_tokens": {
+            "agg": "SUM",
+            "column": "cached_tokens"
+          },
+          "thinking_tokens": {
+            "agg": "SUM",
+            "column": "thinking_tokens"
+          },
+          "total_tokens": {
+            "agg": "SUM",
+            "column": "total_tokens",
+            "default_selected": true,
+            "primary": true
+          },
+          "total_loops": {
+            "agg": "SUM",
+            "column": "loops_executed"
+          }
+        }
+      }
+    },
+    {
+      "name": "usage_peak_vs_offpeak",
+      "kind": "sql",
+      "title": "Peak vs Off-Peak Traffic & Latency",
+      "category": "Platform Usage",
+      "entity": "UsageLedger",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "ui_representation": "stacked_bar",
+      "ui_config": { "x": "traffic_window", "y": "api_calls" },
+      "sample_prompt": "Compare peak vs off-peak and weekend API and LLM traffic, token burn, and latency",
+      "description": "Compares API execution volume, LLM call count, total tokens, and average latency (ms) across UTC WEEKDAY_PEAK (08:00-18:59), WEEKDAY_OFF_PEAK, and WEEKEND traffic windows for [start_date..end_date].",
+      "sql": "SELECT CASE WHEN olap_day_of_week IN (0, 6) THEN 'WEEKEND' WHEN olap_event_hour BETWEEN 8 AND 18 THEN 'WEEKDAY_PEAK' ELSE 'WEEKDAY_OFF_PEAK' END AS traffic_window, SUM(CASE WHEN category = 'API_EXEC' THEN 1 ELSE 0 END) AS api_calls, SUM(CASE WHEN category = 'LLM_CALL' THEN 1 ELSE 0 END) AS llm_calls, COALESCE(SUM(total_tokens), 0) AS total_tokens, ROUND(CAST(COALESCE(AVG(duration_us), 0) / 1000.0 AS DECIMAL(18, 4)), 2) AS avg_latency_ms FROM core_o_.usage_ledger WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1 ORDER BY api_calls DESC, llm_calls DESC"
+    },
+    {
+      "name": "api_and_llm_performance_summary",
+      "kind": "sql",
+      "title": "API & LLM Performance Summary",
+      "category": "Platform Usage",
+      "entity": "UsageLedger",
+      "roles": ["ADMIN", "MANAGER", "FINANCE_ANALYST"],
+      "period_column": "olap_event_date",
+      "ui_representation": "grid",
+      "ui_config": { "x": "operation", "y": "total_calls" },
+      "sample_prompt": "Show API and LLM call counts, success rates, latency, payload bytes, and tokens by module and operation",
+      "description": "Operational performance summary grouped by category (API_EXEC vs LLM_CALL), module_name, and operation: total calls, success rate %, avg/max duration (ms), payload bytes, and total tokens for [start_date..end_date].",
+      "sql": "SELECT COALESCE(category, 'UNKNOWN') AS category, COALESCE(module_name, 'unknown') AS module_name, COALESCE(operation, 'UNKNOWN') AS operation, COUNT(*) AS total_calls, ROUND(CAST(SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0) AS DECIMAL(18, 4)), 1) AS success_rate_pct, ROUND(CAST(COALESCE(AVG(duration_us), 0) / 1000.0 AS DECIMAL(18, 4)), 2) AS avg_duration_ms, ROUND(CAST(COALESCE(MAX(duration_us), 0) / 1000.0 AS DECIMAL(18, 4)), 2) AS max_duration_ms, COALESCE(SUM(bytes_in), 0) AS total_bytes_in, COALESCE(SUM(bytes_out), 0) AS total_bytes_out, COALESCE(SUM(total_tokens), 0) AS total_tokens FROM core_o_.usage_ledger WHERE tenant_mnemonic = :_tenant_mnemonic /* __FILTERS__ */ AND olap_is_current = TRUE GROUP BY 1, 2, 3 ORDER BY total_calls DESC"
+    }
+  ]
+}

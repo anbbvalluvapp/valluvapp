@@ -31,7 +31,7 @@
     "errorAuthFailed": "அங்கீகாரம் தோல்வியடைந்தது. நற்சான்றிதழ்களை சரிபார்க்கவும்.",
     "accessDeniedTitle": "அணுகல் மறுக்கப்பட்டது",
     "missingTenantDescription": "குத்தகைதாரர் சூழல் இல்லை: சரியான குத்தகைதாரர் URL பாதை வழியாக அணுக வேண்டும்.",
-    "exampleUrl": "எடுத்துக்காட்டு: /ayush/theapp/ அல்லது /nallunavu/theapp/",
+    "exampleUrl": "எடுத்துக்காட்டு: /<tenant>/theapp/",
     "ssoSignIn": "SSO மூலம் உள்நுழைக",
     "headerTitle": "valluvapp. பாதுகாப்பான உள்நுழைவு - {tenant}"
   },

@@ -3,14 +3,9 @@ package logging
 import (
 	"context"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
-	"time"
 	"valluvapp/core"
 
 	_ "github.com/go-sql-driver/mysql" // Registers mysql driver
@@ -66,23 +61,6 @@ type Logger struct {
 	sharedState *sharedState
 	slogger     *slog.Logger
 }
-
-// Custom internal Handler engine implementing exactly your previous output configuration signatures
-type customSlogHandler struct {
-	stdout            io.Writer
-	stderr            io.Writer
-	asyncapp          *asyncAppender
-	fileMessageFormat string
-	messageFormat     string
-}
-
-var (
-	ss       *sharedState
-	lssOnce  sync.Once
-	initOnce sync.Once
-	cfg      ConfigSchema
-	asyncapp *asyncAppender
-)
 
 func ResolveLevel(param any) (any, error) {
 	if strVal, ok := param.(string); ok {
@@ -187,85 +165,6 @@ func (l *Logger) GetLoggerFS(loggerName string) (fs.FS, bool) {
 	}
 	return *item, found
 }
-
-func (h *customSlogHandler) Enabled(_ context.Context, _ slog.Level) bool {
-	return true // Checked already upstream via dynamic package layout layers `getEffectiveLevel`
-}
-
-func (h *customSlogHandler) Handle(ctx context.Context, r slog.Record) error {
-	var lvlStr string
-	customLvl := Level(r.Level)
-	if name, identified := levelToString[customLvl]; identified {
-		lvlStr = name
-	} else {
-		lvlStr = "____"
-	}
-
-	// 1. Extract call site location directly from record source info
-	callerStr := "__"
-	if r.PC != 0 {
-		fs := runtime.CallersFrames([]uintptr{r.PC})
-		f, _ := fs.Next()
-		if f.File != "" {
-			callerStr = fmt.Sprintf("%s/%s:%d", filepath.Base(filepath.Dir(f.File)), filepath.Base(f.File), f.Line)
-		}
-	}
-
-	// 2. Extract structured attributes directly from the Record
-	var loggerName, shortKey string
-	r.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "loggerName":
-			loggerName = a.Value.String()
-		case "key":
-			shortKey = a.Value.String()
-		case "caller":
-			if val := a.Value.String(); val != "" {
-				callerStr = val
-			}
-		}
-		return true // Continue iteration
-	})
-
-	// 3. Construct formatted string using cleanly extracted Record properties
-	tenant, _ := core.GetTenantMnemonic(ctx)
-	formatted := fmt.Sprintf("[%s] [%s] [%-4s] [%s] [%s] [%s] ! %s\n",
-		r.Time.Format(time.RFC3339),
-		tenant,
-		shortenedLevel[lvlStr],
-		callerStr,
-		loggerName,
-		shortKey,
-		r.Message, // Unadulterated log message/pattern
-	)
-	rawBytes := []byte(formatted)
-
-	if r.Level >= slog.LevelError {
-		if h.stderr != nil {
-			_, _ = h.stderr.Write(rawBytes)
-		}
-	} else {
-		if h.stdout != nil {
-			_, _ = h.stdout.Write(rawBytes)
-		}
-	}
-	if h != nil && h.asyncapp != nil {
-		h.asyncapp.submit(LogEvent{
-			Timestamp:  r.Time,
-			Tenant:     tenant,
-			Level:      lvlStr,
-			Caller:     callerStr,
-			LoggerName: loggerName,
-			Key:        shortKey,
-			Message:    r.Message,
-			RawBytes:   rawBytes,
-		})
-	}
-	return nil
-}
-
-func (h *customSlogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
-func (h *customSlogHandler) WithGroup(_ string) slog.Handler      { return h }
 
 func (l *Logger) IsEnabledCtx(ctx context.Context, ns string, level Level) bool {
 	tenant, _ := core.GetTenantMnemonic(ctx)

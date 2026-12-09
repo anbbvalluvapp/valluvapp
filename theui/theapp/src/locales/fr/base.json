@@ -31,7 +31,7 @@
     "errorAuthFailed": "Échec de l'authentification. Veuillez vérifier vos identifiants.",
     "accessDeniedTitle": "Accès Refusé",
     "missingTenantDescription": "Contexte de tenant manquant : L'application doit être consultée via un chemin de tenant valide dans l'URL.",
-    "exampleUrl": "Exemple : /ayush/theapp/ ou /nallunavu/theapp/",
+    "exampleUrl": "Exemple : /<tenant>/theapp/",
     "ssoSignIn": "Se connecter avec SSO",
     "headerTitle": "valluvapp. connexion sécurisée - {tenant}"
   },

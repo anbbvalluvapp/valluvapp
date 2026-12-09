@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,8 +28,9 @@ const ENV_MODULES_CSV = ENV_PREFIX + "_MCSV"
 const ENV_DEFAULT_LOCALE = ENV_PREFIX + "_DEFAULT_LOCALE"
 const ENV_JWT_KEY = ENV_PREFIX + "_JWT_KEY"
 const ENV_TENANT_DIR = ENV_PREFIX + "_TENANT_DIR"
+const ENV_REQUIRE_SYSCONTEXT = ENV_PREFIX + "_REQUIRE_SYSCONTEXT"
 
-const ALL_TENANTS_ALLOWED_MODULES = "core,batch,agent,olapagent"
+const ALL_TENANTS_ALLOWED_MODULES = "core,batch,agent"
 const DEFAULT_MODULES_LIST = "hcpayer,hcprovider,finrbank"
 
 var commonModules = strings.Split(ALL_TENANTS_ALLOWED_MODULES, ",")
@@ -49,8 +51,6 @@ func IsDefaultAllowedModule(name string) bool {
 	return slices.Contains(commonModules, clean)
 }
 
-var ENV_MANDATORY = []string{ENV_OLTP_DBUSER, ENV_OLTP_DBPASSWORD, ENV_OLTP_DBSERVER, ENV_OLTP_DBCONNECTSTRING, ENV_SYSID, ENV_JWT_KEY, ENV_TENANT_DIR}
-
 // init establishes configuration variables following the precedence: OS environment ->
 // system-specific <sys_id>.env -> generic system.env, panicking if any mandatory
 // variables remain missing before setting up system context and errors.
@@ -65,6 +65,21 @@ func init() {
 	M2M_COL_NAMES = make([]string, len(M2M_ATTRS))
 	for i, attr := range M2M_ATTRS {
 		M2M_COL_NAMES[i] = ToSnakeCase(attr)
+	}
+
+	for i := range commonModules {
+		commonModules[i] = strings.ToLower(strings.TrimSpace(commonModules[i]))
+	}
+	RegisterErrors(errorDefinitions)
+
+	requireSysContext := true
+	if raw, ok := os.LookupEnv(ENV_REQUIRE_SYSCONTEXT); ok {
+		if v, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			requireSysContext = v
+		}
+	}
+	if !requireSysContext {
+		return
 	}
 
 	_, skipLoading := checkMandatoryEnv()
@@ -90,10 +105,6 @@ func init() {
 	if missing, _ := checkMandatoryEnv(); len(missing) > 0 {
 		panic(AsErr(ErrMissingEnviron, strings.Join(missing, ",")))
 	}
-	for i := range commonModules {
-		commonModules[i] = strings.ToLower(strings.TrimSpace(commonModules[i]))
-	}
 	sysc := createSystemConfig()
 	sysContext = SystemContext{Context: withSystem(sysc.Mnemonic, sysc.DefaultLocale, sysc)}
-	RegisterErrors(errorDefinitions)
 }

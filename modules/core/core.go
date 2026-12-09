@@ -2,8 +2,10 @@ package modcore
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
+	"valluvapp/core"
 	"valluvapp/dmodels/coremodel"
 	"valluvapp/modules"
 	modbase "valluvapp/modules/base"
@@ -11,14 +13,32 @@ import (
 
 const MODULE_NAME = "core"
 
+const ErrAuthorization = core.ErrAuthorization
+
 func (m *CoreModule) Execute(ctx context.Context, req *modules.Request) *modules.Response {
 	if req != nil && req.Method == http.MethodPost {
 		cleanPath := strings.ToLower(strings.Trim(req.Path, "/"))
-		if cleanPath == "sr/transfer" || cleanPath == "servicerequest/transfer" || cleanPath == "service_request/transfer" {
-			return m.handleSRTransfer(ctx, req)
-		}
-		if cleanPath == "up" || cleanPath == "user_password" || cleanPath == "userpassword" {
-			return m.handleSetUserPassword(ctx, req)
+		parts := strings.Split(cleanPath, "/")
+		if len(parts) > 0 && parts[0] != "" {
+			if tbl := m.ResolveEntityTable(parts[0]); tbl != nil {
+				switch {
+				case len(parts) == 2 && parts[1] == "transfer" && tbl.TypeName == "ServiceRequest":
+					if aerr := modules.Authorize(ctx, MODULE_NAME, "ServiceRequest", modules.ActionUpdate); aerr != nil {
+						return modules.CreateResponse(http.StatusForbidden, aerr)
+					}
+					return m.handleSRTransfer(ctx, req)
+				case len(parts) == 1 && tbl.TypeName == "UserPassword":
+					if aerr := modules.Authorize(ctx, MODULE_NAME, "UserPassword", modules.ActionCreate); aerr != nil {
+						return modules.CreateResponse(http.StatusForbidden, aerr)
+					}
+					return m.handleSetAccountPassword(ctx, req, false)
+				case len(parts) == 1 && tbl.TypeName == "SelfCarePassword":
+					if aerr := modules.Authorize(ctx, MODULE_NAME, "SelfCarePassword", modules.ActionCreate); aerr != nil {
+						return modules.CreateResponse(http.StatusForbidden, aerr)
+					}
+					return m.handleSetAccountPassword(ctx, req, true)
+				}
+			}
 		}
 	}
 	return modbase.Process(ctx, m, req)
@@ -42,9 +62,15 @@ func (m *CoreModule) GetAttachmentContent(ctx context.Context, id uint64) (*core
 	if err != nil {
 		return nil, nil, err
 	}
+	if att == nil {
+		return nil, nil, fmt.Errorf("attachment %d not found", id)
+	}
 	attc, err := m.getAttachmentContent(ctx, id)
 	if err != nil {
 		return nil, nil, err
+	}
+	if attc == nil {
+		return nil, nil, fmt.Errorf("attachment content for %d not found", id)
 	}
 	return att, []byte(attc.Contents), nil
 }
